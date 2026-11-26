@@ -4,3 +4,9 @@ tune_params.json
 node_modules/
 .vscode/
 __pycache__/
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+serverless/studios.local.json
+serverless/.env*
