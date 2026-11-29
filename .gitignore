@@ -10,3 +10,15 @@ __pycache__/
 !.dev.vars.example
 serverless/studios.local.json
 serverless/.env*
+.tgcloud/
+serverless/config.local.json
+serverless/tgcloud/lib/settings.js
+serverless/.lightning-bot/
+serverless/.venv-lightning/
+serverless/**/config.local.json
+serverless/**/secrets.local.json
+serverless/**/studios.local.json
+serverless/**/tgcloud/lib/settings.js
+serverless/**/.lightning-bot/
+serverless/**/.venv-lightning/
+serverless/**/.env*

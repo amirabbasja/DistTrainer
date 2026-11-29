@@ -1,9 +1,0 @@
-{
-  "studio_1": {
-    "apiKey": "YOUR_LIGHTNING_SERVICE_ACCOUNT_KEY",
-    "teamspaceId": "YOUR_TEAMSPACE_ID",
-    "studioId": "YOUR_STUDIO_ID",
-    "machine": "cpu-4",
-    "commandToRun": "python /teamspace/studios/this_studio/run.py"
-  }
-}

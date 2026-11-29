@@ -1,0 +1,21 @@
+{
+  "name": "disttrainer-telegram-serverless",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "configure": "node scripts/configure.mjs",
+    "check": "node --experimental-vm-modules scripts/check.mjs",
+    "test": "node --experimental-vm-modules --test --experimental-test-isolation=none test/*.test.js",
+    "login": "tgcloud login",
+    "lightning:login": "node scripts/lightning-login.mjs",
+    "lightning:import": "node scripts/lightning-import.mjs",
+    "predeploy": "npm run configure && npm run check",
+    "deploy": "tgcloud push",
+    "db:migrate": "tgcloud migrate",
+    "status": "tgcloud status",
+    "webhook": "tgcloud webhook",
+    "tick": "node scripts/tick.mjs"
+  },
+  "devDependencies": { "@tgcloud/cli": "0.2.0" }
+}

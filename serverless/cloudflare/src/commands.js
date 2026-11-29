@@ -1,0 +1,99 @@
+export const HELP = `<b>DistTrainer</b>
+Manage your Lightning Studios.
+
+<b>Status</b>
+<code>/list</code> — Show Studio names
+<code>/status STUDIO</code> — Check one Studio
+<code>/status_all</code> — Check all Studios
+
+<b>Start &amp; stop</b>
+<code>/start_single STUDIO</code> — Start a Studio
+<code>/start_all</code> — Start all Studios
+<code>/stop_single STUDIO</code> — Stop a Studio and disable recovery
+<code>/stop_all</code> — Stop all and disable recovery
+
+<b>Automatic recovery</b>
+<code>/keepalive STUDIO</code> — Restart it if it stops
+<code>/keepalive_all</code> — Enable recovery for all
+<code>/pause STUDIO</code> — Disable recovery; leave it running
+<code>/pause_all</code> — Disable recovery for all
+
+<b>Training</b>
+<code>/help training</code> — Training commands and options
+
+Replace STUDIO with a name from /list.
+Starting a Studio does not require a training command.
+
+Queued actions are processed every minute. A busy queue can take longer.`;
+
+export const TRAINING_HELP = `<b>DistTrainer · Training</b>
+Requires <code>commandToRun</code> in your Studio configuration.
+
+<b>Run a command</b>
+<code>/train_single STUDIO</code> — Run on one Studio
+<code>/train_all</code> — Run on all Studios
+<code>/train_multiple STUDIO ...</code> — Run on selected Studios
+
+<b>Training recovery</b>
+<code>/keepalive STUDIO train</code> — Keep the Studio and command running
+<code>/keepalive_all train</code> — Enable for all
+<code>/stop_training</code> — Pause recovery; current work continues
+
+<b>Options</b>
+Add these after a training command:
+• <code>forever</code> — Enable training recovery
+• <code>force_new_run</code> — Pass --forcenewrun to your script
+• <code>force_config {"learning_rate": 0.001}</code> — Pass JSON configuration
+
+<b>Example</b>
+<code>/train_single STUDIO forever</code>
+
+Training recovery relaunches the command after it exits, including successful completion.
+Use /help to return to Studio controls.`;
+
+export function parseCommand(text, studios) {
+  const parts = text.trim().split(/\s+/);
+  let action = parts.shift().replace(/^\//, "").split("@")[0].toLowerCase();
+  if (action === 'help' && parts.length === 1 && parts[0].toLowerCase() === 'training') {
+    return { reply: TRAINING_HELP, parseMode: 'HTML' };
+  }
+  if (["help", "start"].includes(action) && !parts.length) return { reply: HELP, parseMode: 'HTML' };
+  if (action === "list") return { reply: `Available studios:\n${Object.keys(studios).join("\n")}` };
+  if (action === "tick" && !parts.length) return { tick: true };
+  if (["start", "stop"].includes(action) && parts[0] === "single") parts.shift();
+  if (action === "stop_training") action = "pause_all";
+  let targets;
+  if (action.endsWith("_all")) {
+    action = action.slice(0, -4);
+    targets = Object.keys(studios);
+  } else if (action === "train_multiple") {
+    action = "train";
+    targets = [];
+    while (parts.length && !["forever", "force_new_run", "force_config"].includes(parts[0])) targets.push(parts.shift());
+  } else {
+    action = action.replace(/_single$/, "");
+    targets = [parts.shift()];
+  }
+  if (!["status", "start", "stop", "keepalive", "pause", "train"].includes(action)) throw new Error("Unknown command. Send /help.");
+  if (!targets.length || targets.some(name => !Object.hasOwn(studios, name))) throw new Error("Unknown or missing studio. Send /list.");
+  targets = [...new Set(targets)];
+  const options = {};
+  while (parts.length) {
+    const option = parts.shift();
+    if (option === "train" && action === "keepalive") options.train = true;
+    else if (option === "forever" && action === "train") options.forever = true;
+    else if (option === "force_new_run" && action === "train") options.forceNewRun = true;
+    else if (option === "force_config" && action === "train") {
+      try { options.config = JSON.parse(parts.join(" ")); } catch { throw new Error("force_config needs valid JSON"); }
+      parts.length = 0;
+    } else throw new Error(`Unsupported option: ${option}`);
+  }
+  if (action === "train" || options.train) {
+    if (targets.some(name => !studios[name].commandToRun)) throw new Error("Training requires commandToRun in the studio configuration");
+  }
+  if (action === "train" && options.forever) {
+    action = "keepalive";
+    options.train = true;
+  }
+  return { action, targets, options };
+}

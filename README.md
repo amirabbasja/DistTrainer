@@ -7,20 +7,57 @@
 
 Dist trainer is a repository written in javascript (Empowered by Node.js) and Python for running multiple scripts in multiple HPCs (High performance computers) derived them a single machine. It is simple, and easy to use. In the latest version of this project, **gride search** for hyperparameter tuning of a machine learning model is added. For now, we have adapted this project for using lightning studios. other than CLI, this code can also be controlled from a telegram bot. 
 
-## Serverless Telegram bot (free hosting, no VPS)
+## Serverless Telegram bot: Cloudflare or Telegram hosting
 
-The alternative version in [`serverless/`](serverless/README.md) runs on **Cloudflare Workers Free + D1 Free**. Telegram webhooks receive commands, D1 stores queued work and recovery settings, and a cron trigger checks for stopped Lightning Studios. It uses Lightning's HTTP APIs directly, so Node.js and Python do not need to stay running on your computer.
+The repository supports two independent deployment targets:
 
-It supports listing, status, starting/stopping, detached training commands, and automatic session/training recovery. For example:
+| Target | Code and setup | Execution | Database |
+| --- | --- | --- | --- |
+| **Cloudflare Workers + D1** | [`serverless/cloudflare/`](serverless/cloudflare/README.md) | Telegram webhooks save commands; a minute cron runs queued work and recovery automatically. | Cloudflare D1 SQLite |
+| **Telegram Serverless** | [`serverless/telegram/`](serverless/telegram/README.md) | Telegram invokes JavaScript handlers; `/tick` advances waiting work. Unattended recovery needs an external scheduler. | Telegram's built-in SQLite |
 
-```text
-/keepalive_all          # Restart stopped Studios automatically
-/keepalive studio_1 train  # Also keep commandToRun running
-/pause_all              # Disable recovery, leave current compute running
-/stop_all               # Disable recovery and stop compute
-```
+Choose Cloudflare while Telegram Serverless is unavailable. Both versions control Lightning Studios through HTTP and support a browser-approved Lightning login without an API key. Training runs in Lightning Studios. The local Python SDK is used only for initial login; its saved tokens are transferred into the chosen backend and refreshed there on demand.
 
-Follow the [serverless setup guide](serverless/README.md) to deploy it. The original polling bot and CLI below remain available. Hosting fits the free allowances for a small personal bot; Lightning compute usage follows your Lightning plan.
+### Cloudflare setup
+
+1. Use Node.js 22.13+ and Python on your PC. Create a Cloudflare account and a Telegram bot through BotFather. Use the Cloudflare Free plan for this small control service; Lightning compute follows your Lightning plan.
+2. Run `cd serverless/cloudflare`, `npm ci`, and copy `config.example.json` to `config.local.json`. Fill in your Telegram chat/user IDs and Lightning resource IDs, machine, and training command. Keep session authentication enabled.
+3. Run `npm run configure` to generate `secrets.local.json` with random webhook/import secrets. Add your Telegram bot token to that private file, then rerun `npm run configure`.
+4. Run `npm run login` and `npm run db:create`. Put the returned database ID in `wrangler.jsonc`, then run `npm run db:migrate`, `npm run deploy`, and `npm run secrets`. Save the printed HTTPS `workers.dev` URL.
+5. Create the local login environment with `python3 -m venv .venv-lightning` and `.venv-lightning/bin/pip install lightning-sdk==2026.11.20`. Run `npm run lightning:login`, open the printed URL, and paste the returned code into the CLI terminal. Run `npm run lightning:import -- https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev` to transfer the dedicated login to D1.
+6. Run `npm run webhook -- set https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev`, then `npm run webhook -- info`. Send `/list` and `/status_all` in Telegram. Queued commands and recovery checks run on the configured minute cron; no external scheduler or always-on PC is required.
+
+The [Cloudflare guide](serverless/cloudflare/README.md) includes complete commands, secrets, testing, free-plan limits, and troubleshooting.
+
+### Cloudflare response time
+
+`/help`, `/help training`, and `/list` reply immediately, subject to normal network delays. Studio-control commands such as start, stop, status, training, and keepalive are saved to D1 and acknowledged promptly, then executed by Cloudflare's scheduler. The scheduler is a timer on Cloudflare's servers, configured to run every minute even when your PC is off.
+
+"Processing starts on a minute cron tick" means the command is queued, not completed. With an idle queue, its first attempt normally begins within roughly one minute. Each tick attempts only one queued job, so a backlog or an all-Studio command can take longer. Lightning boot time, startup follow-up checks, and retries add further delay. A `Pending` status means the Studio is still starting, not that it is ready.
+
+This delay comes from the current queue design. Immediate execution of user commands, with the scheduler handling follow-ups and recovery, is a possible future improvement; it is not implemented yet. See the [detailed timing guide](serverless/cloudflare/README.md#response-time-and-scheduled-processing).
+
+### Telegram Serverless setup
+
+1. In BotFather, enable your bot's Serverless feature if available, then get its **Serverless → CLI Access → Access token**. This differs from the ordinary bot API token.
+2. Run `cd serverless/telegram`, `npm ci`, and copy `config.example.json` to `config.local.json`. Fill in chat/user IDs and Lightning resource IDs, machine, and training command.
+3. Run `npm run configure`, `npm run login`, `npm run deploy`, `npm run db:migrate`, and `npm run webhook`. The login prompt takes the Telegram Serverless CLI token; Telegram manages its webhook.
+4. Create `.venv-lightning` and install `lightning-sdk==2026.11.20` as above. Run `npm run lightning:login`, finish the browser flow, then run `npm run lightning:import` from the Telegram folder.
+5. Send `/list` and `/status_all` to verify access. Send `/tick` after a minute to continue waiting startups/retries. An external scheduler can invoke `npm run tick` for unattended recovery; current Telegram documentation does not describe a native cron trigger.
+
+The [Telegram guide](serverless/telegram/README.md) includes complete commands and platform-specific limits.
+
+### Login ownership, commands, and switching targets
+
+Use **separate dedicated Lightning logins for each active backend**. Refresh tokens rotate; copying one active login to both providers can revoke it. Each folder's login wrapper uses its own Git-ignored `.lightning-bot/` directory, and a confirmed import removes the local login file. Tokens are not sent through Telegram chat. If renewal becomes unsafe or the session expires, repeat the dedicated login/import flow.
+
+The bot's `/help` page groups Studio controls into readable sections; `/help training` shows training commands and advanced options. Both support `/list`, `/status STUDIO`, `/status_all`, `/start_single STUDIO`, `/start_all`, `/stop_single STUDIO`, `/stop_all`, `/train_single STUDIO`, `/train_all`, `/train_multiple STUDIO ...`, `/keepalive STUDIO [train]`, `/keepalive_all [train]`, `/pause STUDIO`, `/pause_all`, `/stop_training`, and `/help`. Training accepts `forever`, `force_new_run`, and `force_config JSON`. For session-only operation, omit `commandToRun` or leave it blank (whitespace-only also counts as unset). `/start_single`, `/start_all`, and session-only `/keepalive` work without a workload command; training commands and `keepalive ... train` require one. Recovery is opt-in. `/pause_all` leaves running compute alone; `/stop_all` also stops it. Grid search, training images, and result downloads remain in the original Node/Python implementation below.
+
+A Telegram bot has one active webhook receiver. To switch hosting, send `/pause_all` to the old deployment and wait for confirmation. Stop its external scheduler or Cloudflare cron before registering the other receiver. Do not keep the old polling bot running. Provider databases/queues/logins are independent and are not migrated automatically. Use separate Telegram bots and Lightning login sessions if both deployments must run simultaneously.
+
+Run `npm test` and `npm run check` inside each provider folder; Telegram's module check requires local configuration first. Local tests mock external services and exercise real SQLite SQL. Cloudflare's check builds the actual Worker; its optional `npm run test:runtime` verifies the compiled Worker against local D1 with outbound requests blocked. Live credentials, platform availability, and live CPU consumption still need verification during your deployment.
+
+The original Node/Python polling bot and CLI remain available below.
 
 ## How to install
 

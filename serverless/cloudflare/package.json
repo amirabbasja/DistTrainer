@@ -1,0 +1,23 @@
+{
+  "name": "disttrainer-cloudflare",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "configure": "node scripts/configure.mjs",
+    "login": "wrangler login",
+    "secrets": "node scripts/secrets.mjs",
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "check": "wrangler deploy --dry-run",
+    "test": "node --test --experimental-test-isolation=none test/*.test.js",
+    "test:runtime": "npm run check -- --outdir .wrangler/check && node test/runtime-smoke.mjs",
+    "db:create": "wrangler d1 create disttrainer-cloudflare",
+    "db:local": "wrangler d1 migrations apply disttrainer-cloudflare --local",
+    "db:migrate": "wrangler d1 migrations apply disttrainer-cloudflare --remote",
+    "webhook": "node scripts/webhook.mjs",
+    "lightning:login": "node scripts/lightning-login.mjs",
+    "lightning:import": "node scripts/lightning-import.mjs"
+  },
+  "devDependencies": { "wrangler": "^4.0.0" }
+}
