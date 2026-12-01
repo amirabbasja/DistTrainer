@@ -115,7 +115,9 @@ Slash-prefixed commands, plain text, and `/command@your_bot` work.
 | `/help`, `/start` | Show formatted Studio controls. |
 | `/help training` | Show training commands and advanced options. |
 | `/list` | List Studio aliases. |
-| `/status STUDIO`, `/status_all` | Report status and saved recovery mode. |
+| `/status STUDIO`, `/status_all` | Show all requested Studios in one result, including keepalive, command configuration, and startup command activation. |
+| `/startup_cmd_on STUDIO`, `/startup_cmd_on_all` | Enable the configured `commandToRun` once after each bot-managed startup. |
+| `/startup_cmd_off STUDIO`, `/startup_cmd_off_all` | Disable automatic command launches while keeping session keepalive unchanged; current work continues. |
 | `/start_single STUDIO`, `/start_all` | Request compute startup once. |
 | `/stop_single STUDIO`, `/stop_all` | Disable recovery, cancel older starts/training, and stop compute. |
 | `/keepalive STUDIO`, `/keepalive_all` | Save session recovery; check when invoked. |
@@ -123,6 +125,8 @@ Slash-prefixed commands, plain text, and `/command@your_bot` work.
 | `/pause STUDIO`, `/pause_all`, `/stop_training` | Disable recovery and cancel older queued launches; leave current compute running. |
 | `/train_single STUDIO`, `/train_all`, `/train_multiple STUDIO ...` | Start compute if needed, then submit training once. |
 | `/tick` | Advance pending commands, due recovery checks, and saved replies. |
+
+Startup command activation is saved independently of Studio keepalive and survives `/pause` and `/stop`. It is off by default; `keepalive ... train` also enables it. `/startup_cmd_on` requires a configured command and takes effect on the next bot-managed start; it does not launch a command immediately. `/startup_cmd_off` also turns training recovery into session-only recovery. Explicit `/train_*` commands still run on request. Unlike training recovery, startup-only activation does not relaunch a command after it finishes.
 
 Training accepts `forever`, `force_new_run`, and `force_config JSON`:
 

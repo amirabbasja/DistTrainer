@@ -130,7 +130,9 @@ Both slash commands and plain text work, including `/command@your_bot` in groups
 | `/help`, `/start` | Show formatted Studio controls. |
 | `/help training` | Show training commands and advanced options. |
 | `/list` | List Studio aliases. |
-| `/status STUDIO`, `/status_all` | Query Lightning status and report saved recovery mode. |
+| `/status STUDIO`, `/status_all` | Show all requested Studios in one result, including keepalive, command configuration, and startup command activation. |
+| `/startup_cmd_on STUDIO`, `/startup_cmd_on_all` | Enable the configured `commandToRun` once after each bot-managed startup. |
+| `/startup_cmd_off STUDIO`, `/startup_cmd_off_all` | Disable automatic command launches while keeping session keepalive unchanged; current work continues. |
 | `/start_single STUDIO`, `/start_all` | Request a one-off compute start. |
 | `/stop_single STUDIO`, `/stop_all` | Disable recovery, cancel older launches, and stop compute. |
 | `/keepalive STUDIO [train]`, `/keepalive_all [train]` | Enable automatic session recovery; optionally keep the command running too. |
@@ -138,6 +140,8 @@ Both slash commands and plain text work, including `/command@your_bot` in groups
 | `/train_single STUDIO`, `/train_all`, `/train_multiple STUDIO ...` | Start compute if needed and submit the configured training command once. |
 | `/exec STUDIO COMMAND` | Start compute if needed and run an arbitrary shell command once. Reply includes its log path. |
 | `/tick` | Explain that this deployment already advances work on minute cron ticks. |
+
+Startup command activation is saved independently of Studio keepalive and survives `/pause` and `/stop`. It is off by default; `keepalive ... train` also enables it. `/startup_cmd_on` requires a configured command and takes effect on the next bot-managed start; it does not launch a command immediately. `/startup_cmd_off` also turns training recovery into session-only recovery. Explicit `/train_*` commands still run on request. Unlike training recovery, startup-only activation does not relaunch a command after it finishes.
 
 Training accepts `forever`, `force_new_run`, and `force_config JSON`, for example:
 

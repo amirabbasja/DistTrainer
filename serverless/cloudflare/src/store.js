@@ -5,9 +5,13 @@ export class Store {
 
   async enqueue(command, updateId, now) {
     // Retrying a partially written fan-out is safe: every target has its own ID.
+    // Status replies wait for this many results, even across runner ticks.
+    const options = { ...command.options,
+      ...(command.action === 'status' ? { statusCount: command.targets.length } : {}),
+    };
     for (const name of command.targets) {
       await this.db.run(sql`INSERT OR IGNORE INTO jobs (id, studio, action, options, created_at, available_at)
-        VALUES (${`${updateId}:${name}`}, ${name}, ${command.action}, ${JSON.stringify(command.options)}, ${now}, ${now})`);
+        VALUES (${`${updateId}:${name}`}, ${name}, ${command.action}, ${JSON.stringify(options)}, ${now}, ${now})`);
     }
   }
 
@@ -59,18 +63,33 @@ export class Store {
     return this.db.run(sql`INSERT OR IGNORE INTO outbox (id, message, available_at) VALUES (${id}, ${message}, ${now})`);
   }
   async nextNotification(now) {
-    return this.db.get(sql`SELECT 'job' AS source, id, message, notification_at AS available_at, notification_attempts AS attempts
-      FROM jobs WHERE done_at IS NOT NULL AND notified = 0 AND message IS NOT NULL AND notification_at <= ${now}
+    return this.db.get(sql`WITH status_groups AS (
+      SELECT substr(id, 1, instr(id, ':')) AS group_id,
+        'Studios status' || char(10) || char(10) || group_concat(message, char(10) || char(10)) AS message,
+        max(notification_at) AS available_at, max(notification_attempts) AS attempts
+      FROM (SELECT * FROM jobs WHERE action = 'status' AND notified = 0 ORDER BY studio)
+      GROUP BY group_id
+      HAVING count(*) = COALESCE(max(json_extract(options, '$.statusCount')), count(*))
+        AND count(done_at) = count(*) AND max(notification_at) <= ${now}
+    )
+      SELECT 'job' AS source, id, message, notification_at AS available_at, notification_attempts AS attempts
+      FROM jobs WHERE action != 'status' AND done_at IS NOT NULL AND notified = 0 AND message IS NOT NULL AND notification_at <= ${now}
+      UNION ALL SELECT 'status' AS source, group_id AS id, message, available_at, attempts FROM status_groups
       UNION ALL SELECT 'outbox' AS source, id, message, available_at, attempts FROM outbox WHERE available_at <= ${now}
       ORDER BY available_at, id LIMIT 1`);
   }
   async sent(item) {
+    if (item.source === 'status') return this.db.run(sql`UPDATE jobs SET notified = 1
+      WHERE action = 'status' AND substr(id, 1, instr(id, ':')) = ${item.id}`);
     return item.source === 'job'
       ? this.db.run(sql`UPDATE jobs SET notified = 1 WHERE id = ${item.id}`)
       : this.db.run(sql`DELETE FROM outbox WHERE id = ${item.id}`);
   }
   async retryNotification(item, now) {
     const next = now + Math.min(2 ** Math.min(item.attempts, 6), 60) * 60000;
+    if (item.source === 'status') return this.db.run(sql`UPDATE jobs
+      SET notification_attempts = notification_attempts + 1, notification_at = ${next}
+      WHERE action = 'status' AND substr(id, 1, instr(id, ':')) = ${item.id}`);
     return item.source === 'job'
       ? this.db.run(sql`UPDATE jobs SET notification_attempts = notification_attempts + 1, notification_at = ${next} WHERE id = ${item.id}`)
       : this.db.run(sql`UPDATE outbox SET attempts = attempts + 1, available_at = ${next} WHERE id = ${item.id}`);

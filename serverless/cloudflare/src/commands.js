@@ -4,7 +4,7 @@ Manage your Lightning Studios.
 <b>Status</b>
 <code>/list</code> — Show Studio names
 <code>/status STUDIO</code> — Check one Studio
-<code>/status_all</code> — Check all Studios
+<code>/status_all</code> — Check all Studios in one result
 
 <b>Start &amp; stop</b>
 <code>/start_single STUDIO</code> — Start a Studio
@@ -17,6 +17,11 @@ Manage your Lightning Studios.
 <code>/keepalive_all</code> — Enable recovery for all
 <code>/pause STUDIO</code> — Disable recovery; leave it running
 <code>/pause_all</code> — Disable recovery for all
+
+<b>Startup command</b>
+<code>/startup_cmd_on STUDIO</code> — Enable commandToRun on startup
+<code>/startup_cmd_off STUDIO</code> — Disable it; current work continues
+<code>/startup_cmd_on_all</code> / <code>/startup_cmd_off_all</code> — Apply to all
 
 <b>Training</b>
 <code>/help training</code> — Training commands and options
@@ -90,7 +95,7 @@ export function parseCommand(text, studios) {
     action = action.replace(/_single$/, "");
     targets = [parts.shift()];
   }
-  if (!["status", "start", "stop", "keepalive", "pause", "train"].includes(action)) throw new Error("Unknown command. Send /help.");
+  if (!["status", "start", "stop", "keepalive", "pause", "train", "startup_cmd_on", "startup_cmd_off"].includes(action)) throw new Error("Unknown command. Send /help.");
   if (!targets.length || targets.some(name => !Object.hasOwn(studios, name))) throw new Error("Unknown or missing studio. Send /list.");
   targets = [...new Set(targets)];
   const options = {};
@@ -104,7 +109,7 @@ export function parseCommand(text, studios) {
       parts.length = 0;
     } else throw new Error(`Unsupported option: ${option}`);
   }
-  if (action === "train" || options.train) {
+  if (action === "train" || action === "startup_cmd_on" || options.train) {
     if (targets.some(name => !studios[name].commandToRun)) throw new Error("Training requires commandToRun in the studio configuration");
   }
   if (action === "train" && options.forever) {

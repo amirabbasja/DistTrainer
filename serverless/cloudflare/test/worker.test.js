@@ -335,3 +335,79 @@ test('start and session keepalive work with omitted, empty, or whitespace-only c
     assert.match(recovery.text, /Training requires commandToRun/);
   }
 });
+
+
+test('startup commands run once per start and can be disabled independently of keepalive', async () => {
+  const s = setup();
+  await s.send('/startup_cmd_on main', 101, now);
+  await s.tick(now);
+  assert.deepEqual(s.calls, []);
+  assert.equal(s.env.DB.sqlite.prepare('SELECT mode FROM studios').get().mode, 'off');
+  await s.send('/start_single main', 102, now + 1000);
+  await s.tick(now + 1000);
+  assert.deepEqual(s.calls, ['start']);
+  s.setPhase('Running');
+  await s.tick(now + 61000);
+  assert.equal(typeof s.calls[1], 'object');
+  assert.match(s.calls[1].id, /^startup:main:/);
+  await s.tick(now + 121000);
+  assert.equal(s.calls.length, 2);
+  await s.send('/keepalive main', 103, now + 122000);
+  await s.tick(now + 122000);
+  s.setPhase('Stopped');
+  await s.tick(now + 8 * 60000);
+  assert.equal(s.calls.at(-1), 'start');
+  s.setPhase('Running');
+  await s.tick(now + 9 * 60000);
+  assert.equal(s.calls.filter(call => typeof call === 'object').length, 2);
+  await s.send('/startup_cmd_off main', 104, now + 10 * 60000);
+  await s.tick(now + 10 * 60000);
+  assert.equal(s.env.DB.sqlite.prepare('SELECT mode FROM studios').get().mode, 'session');
+  s.setPhase('Stopped');
+  await s.tick(now + 20 * 60000);
+  s.setPhase('Running');
+  await s.tick(now + 21 * 60000);
+  assert.equal(s.calls.filter(call => typeof call === 'object').length, 2);
+});
+
+test('startup command toggles validate configuration and preserve the setting through pause', async () => {
+  const s = setup();
+  await s.send('/startup_cmd_on_all', 201, now);
+  await s.tick(now);
+  await s.send('/pause_all', 202, now + 1000);
+  await s.tick(now + 1000);
+  const state = s.env.DB.sqlite.prepare('SELECT * FROM studios').get();
+  assert.equal(state.mode, 'off');
+  assert.equal(JSON.parse(state.options).startupCommand, true);
+  await s.send('/startup_cmd_off_all', 203, now + 2000);
+  await s.tick(now + 2000);
+  assert.equal(JSON.parse(s.env.DB.sqlite.prepare('SELECT options FROM studios').get().options).startupCommand, false);
+});
+
+
+test('status_all sends one combined result after every Studio finishes, with delivery retries', async () => {
+  const studios = { main: baseSettings.studios.main, other: { ...baseSettings.studios.main, studioId: "other-studio", commandToRun: undefined } };
+  const s = setup({ ...baseSettings, studios });
+  const store = new Store(new Database(s.env.DB));
+  const state = await store.state('main');
+  state.mode = 'train';
+  state.next_check = now + 999999;
+  await store.save(state);
+  await s.send('/status_all', 301);
+  await s.tick();
+  assert.equal(s.messages.length, 0);
+  s.dependencies.fetcher = async () => Response.json({ ok: false });
+  await s.tick();
+  assert.equal(s.messages.length, 0);
+  const result = await store.nextNotification(now + 60000);
+  assert.match(result.message, /main — Stopped\n  Keepalive: ON\n  commandToRun: configured\n  Run on startup: ON/);
+  assert.match(result.message, /other — Stopped\n  Keepalive: OFF\n  commandToRun: not configured\n  Run on startup: OFF/);
+  s.dependencies.fetcher = async (url, request) => {
+    s.messages.push(JSON.parse(request.body).text);
+    return Response.json({ ok: true });
+  };
+  await s.tick(now + 60000);
+  await s.tick(now + 120000);
+  assert.equal(s.messages.length, 1);
+  assert.equal(s.env.DB.sqlite.prepare('SELECT count(*) AS n FROM jobs WHERE notified = 0').get().n, 0);
+});

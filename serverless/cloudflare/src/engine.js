@@ -7,12 +7,27 @@ export function safeError(error) {
   return "Operation failed; check the configuration and provider availability";
 }
 
-async function ensureRunning(client, state) {
+function startupEnabled(state) {
+  return JSON.parse(state.options).startupCommand ?? (state.mode === "train");
+}
+
+function statusMessage(name, studio, state) {
+  return `${name} — ${state.last_status}
+  Keepalive: ${state.mode !== "off" ? "ON" : "OFF"}
+  commandToRun: ${studio.commandToRun ? "configured" : "not configured"}
+  Run on startup: ${studio.commandToRun && startupEnabled(state) ? "ON" : "OFF"}${state.last_error ? `
+  Last error: ${state.last_error}` : ""}`;
+}
+
+async function ensureRunning(client, state, now) {
   const status = await client.status();
   state.last_status = status.phase;
   if (status.phase === "Stopped") {
     await client.start();
     state.last_status = "Pending";
+    if (startupEnabled(state)) {
+      state.options = JSON.stringify({ ...JSON.parse(state.options), startupRunId: `startup:${state.name}:${now}` });
+    }
     return { ready: false, started: true };
   }
   if (["Failed", "Deleted", "Unknown"].includes(status.phase)) throw new Error(`Studio is ${status.phase}`);
@@ -25,9 +40,22 @@ export async function processJob(job, config, store, now, clientFactory) {
   const options = JSON.parse(job.options);
   const state = await store.state(job.studio);
   try {
+    if (["startup_cmd_on", "startup_cmd_off"].includes(job.action)) {
+      const enabled = job.action === "startup_cmd_on";
+      const saved = JSON.parse(state.options);
+      saved.startupCommand = enabled;
+      if (!enabled) {
+        delete saved.startupRunId;
+        if (state.mode === "train") state.mode = "session";
+      }
+      state.options = JSON.stringify(saved);
+      await store.save(state);
+      return store.finish(job, `${job.studio}: commandToRun on startup ${enabled ? "enabled" : "disabled"}; current work continues.`, now);
+    }
     if (["pause", "stop"].includes(job.action)) {
+      const enabled = startupEnabled(state);
       state.mode = "off";
-      state.options = "{}";
+      state.options = JSON.stringify({ startupCommand: enabled });
       await store.save(state);
       await store.cancelEarlier(job, now);
       if (job.action === "pause") return store.finish(job, `${job.studio}: recovery paused; older queued starts/commands cancelled.`, now);
@@ -39,8 +67,9 @@ export async function processJob(job, config, store, now, clientFactory) {
       return store.finish(job, `${job.studio}: stop requested; recovery disabled.`, now);
     }
     if (job.action === "keepalive") {
+      const enabled = options.train || startupEnabled(state);
       state.mode = options.train ? "train" : "session";
-      state.options = JSON.stringify(options);
+      state.options = JSON.stringify({ ...JSON.parse(state.options), ...options, startupCommand: enabled });
       state.next_check = now;
       state.failures = 0;
       state.last_error = null;
@@ -51,21 +80,30 @@ export async function processJob(job, config, store, now, clientFactory) {
     if (job.action === "status") {
       state.last_status = (await client.status()).phase;
       await store.save(state);
-      return store.finish(job, `${job.studio}: ${state.last_status}; recovery: ${state.mode}${state.last_error ? `; last error: ${state.last_error}` : ""}`, now);
+      return store.finish(job, statusMessage(job.studio, studio, state), now);
     }
     if (now - job.created_at > 30 * 60000) throw new Error("Startup timed out");
-    const result = await ensureRunning(client, state);
+    const result = await ensureRunning(client, state, now);
     await store.save(state);
     if (!result.ready) return store.defer(job, now);
+    const saved = JSON.parse(state.options);
+    if (job.action === "train") await client.train(options, job.id);
+    else if (startupEnabled(state) && saved.startupRunId) await client.train(saved, saved.startupRunId);
+    if (saved.startupRunId) {
+      delete saved.startupRunId;
+      state.options = JSON.stringify(saved);
+      await store.save(state);
+    }
     if (job.action === "exec") {
       const { logPath } = await client.execute(options.command, job.id);
       return store.finish(job, `${job.studio}: shell command submitted. Log: ${logPath}`, now);
     }
-    if (job.action === "train") await client.train(options, job.id);
     return store.finish(job, `${job.studio}: ${job.action === "train" ? "training command submitted in the Studio" : "running"}.`, now);
   } catch (error) {
     const message = safeError(error);
     if (job.attempts >= 2 || now - job.created_at > 30 * 60000) {
+      if (job.action === "status") return store.finish(job,
+        statusMessage(job.studio, studio, { ...state, last_status: "Unavailable", last_error: message }), now, message);
       return store.finish(job, `${job.studio}: ${job.action} failed. ${message}.`, now, message);
     }
     await store.defer(job, now, true);
@@ -77,9 +115,12 @@ export async function reconcile(state, config, store, now, clientFactory) {
   if (!studio) { state.mode = "off"; return store.save(state); }
   try {
     const client = clientFactory(studio);
-    const result = await ensureRunning(client, state);
-    if (result.ready && state.mode === "train") {
-      await client.train(JSON.parse(state.options), `recovery:${state.name}:${now}`);
+    const result = await ensureRunning(client, state, now);
+    const saved = JSON.parse(state.options);
+    if (result.ready && (state.mode === "train" || (startupEnabled(state) && saved.startupRunId))) {
+      await client.train(saved, saved.startupRunId ?? `recovery:${state.name}:${now}`);
+      delete saved.startupRunId;
+      state.options = JSON.stringify(saved);
     }
     state.next_check = now + (result.ready ? 5 : 1) * 60000;
     state.failures = 0;

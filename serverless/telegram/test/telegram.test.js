@@ -235,3 +235,64 @@ test('start and session recovery work without a training command', async () => {
     assert.match(s.messages.at(-1), /Training requires commandToRun/);
   }
 });
+
+
+test('startup commands run once per start and can be disabled independently of keepalive', async () => {
+  const s = await setup();
+  await s.send('/startup_cmd_on main', 101, {}, now);
+  assert.deepEqual(s.calls, []);
+  assert.equal(s.sqlite.prepare('SELECT mode FROM studios').get().mode, 'off');
+  await s.send('/start_single main', 102, {}, now + 1000);
+  assert.deepEqual(s.calls, ['start']);
+  s.setPhase('Running');
+  await s.tick(now + 61000);
+  assert.equal(typeof s.calls[1], 'object');
+  assert.match(s.calls[1].id, /^startup:main:/);
+  await s.tick(now + 121000);
+  assert.equal(s.calls.length, 2);
+  await s.send('/keepalive main', 103, {}, now + 122000);
+  s.setPhase('Stopped');
+  await s.tick(now + 8 * 60000);
+  assert.equal(s.calls.at(-1), 'start');
+  s.setPhase('Running');
+  await s.tick(now + 9 * 60000);
+  assert.equal(s.calls.filter(call => typeof call === 'object').length, 2);
+  await s.send('/startup_cmd_off main', 104, {}, now + 10 * 60000);
+  assert.equal(s.sqlite.prepare('SELECT mode FROM studios').get().mode, 'session');
+  s.setPhase('Stopped');
+  await s.tick(now + 20 * 60000);
+  s.setPhase('Running');
+  await s.tick(now + 21 * 60000);
+  assert.equal(s.calls.filter(call => typeof call === 'object').length, 2);
+});
+
+test('startup command toggles validate configuration and preserve the setting through pause', async () => {
+  const s = await setup();
+  await s.send('/startup_cmd_on_all', 201, {}, now);
+  await s.send('/pause_all', 202, {}, now + 1000);
+  const state = s.sqlite.prepare('SELECT * FROM studios').get();
+  assert.equal(state.mode, 'off');
+  assert.equal(JSON.parse(state.options).startupCommand, true);
+  await s.send('/startup_cmd_off_all', 203, {}, now + 2000);
+  assert.equal(JSON.parse(s.sqlite.prepare('SELECT options FROM studios').get().options).startupCommand, false);
+});
+
+
+test('status_all combines every Studio and isolates separate status requests', async () => {
+  const studios = { main: studio, other: { ...studio, studioId: "other-studio", commandToRun: undefined } };
+  const s = await runtime({ ...settings, studios }, {
+    clientFactory: () => ({ status: async () => ({ phase: 'Running', ready: true }) }),
+  });
+  await s.send('/startup_cmd_on main', 301, {}, now);
+  s.messages.length = 0;
+  await s.send('/status_all', 302, {}, now + 1000);
+  assert.equal(s.messages.length, 1);
+  assert.match(s.messages[0], /main — Running\n  Keepalive: OFF\n  commandToRun: configured\n  Run on startup: ON/);
+  assert.match(s.messages[0], /other — Running\n  Keepalive: OFF\n  commandToRun: not configured\n  Run on startup: OFF/);
+  await s.send('/status main', 303, {}, now + 2000);
+  assert.equal(s.messages.length, 2);
+  assert.doesNotMatch(s.messages[1], /other/);
+  const { parseCommand } = await s.load('lib/commands.js');
+  assert.throws(() => parseCommand('/startup_cmd_on other', studios), /commandToRun/);
+  assert.equal(parseCommand('/startup_cmd_off_all', studios).targets.length, 2);
+});
