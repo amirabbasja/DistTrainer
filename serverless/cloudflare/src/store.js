@@ -43,7 +43,7 @@ export class Store {
   async cancelEarlier(job, now) {
     return this.db.run(sql`UPDATE jobs SET done_at = ${now}, error = 'Cancelled by pause/stop', notified = 1
       WHERE studio = ${job.studio} AND id != ${job.id} AND done_at IS NULL AND created_at <= ${job.created_at}
-      AND action IN ('start', 'train', 'keepalive')`);
+      AND action IN ('start', 'train', 'keepalive', 'exec')`);
   }
   async finish(job, message, now, error = null) {
     // Result and completion commit in ONE statement: no unsupported transaction

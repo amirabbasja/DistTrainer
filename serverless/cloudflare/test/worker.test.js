@@ -26,6 +26,10 @@ function setup(settings = baseSettings) {
     start: async () => { calls.push('start'); phase = 'Pending'; },
     stop: async () => { calls.push('stop'); phase = 'Stopped'; },
     train: async (options, id) => calls.push({ options, id }),
+    execute: async (command, id) => {
+      calls.push({ command, id });
+      return { sessionName: 'shell-session', logPath: '/studio/commands/job.log' };
+    },
   };
   const dependencies = { clientFactory: () => client, fetcher: async (url, request) => {
     messages.push(JSON.parse(request.body).text);
@@ -50,12 +54,134 @@ test('webhooks validate secrets, chat IDs, user allowlists and non-text messages
 
 test('queued commands are deduplicated and webhook acknowledgment does not call Lightning', async () => {
   const s = setup();
-  assert.match((await (await s.send('/start_single@mybot main', 10)).json()).text, /Queued/);
+  assert.equal((await (await s.send('/start_single@mybot main', 10)).json()).text, 'Queued start: main.');
   await s.send('/start_single main', 10);
   assert.equal(s.env.DB.sqlite.prepare('SELECT count(*) AS n FROM jobs').get().n, 1);
   assert.deepEqual(s.calls, []);
   await s.tick();
   assert.deepEqual(s.calls, ['start']);
+});
+
+test('immediate webhook processing acknowledges before Lightning finishes and deduplicates', async () => {
+  const s = setup();
+  const tasks = [];
+  let release;
+  s.client.start = () => new Promise(resolve => { release = resolve; s.calls.push('start'); });
+  const ctx = { waitUntil: task => {
+    assert.equal(s.env.DB.sqlite.prepare('SELECT count(*) AS n FROM jobs').get().n, 1);
+    tasks.push(task);
+  } };
+  const response = await webhook(messageRequest('/start_single main', 10), s.env, now, ctx, s.dependencies);
+  assert.equal((await response.json()).text, 'Queued start: main.');
+  assert.equal(tasks.length, 1);
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(s.calls, ['start']);
+  release();
+  await Promise.all(tasks);
+  await webhook(messageRequest('/start_single main', 10), s.env, now, ctx, s.dependencies);
+  await Promise.all(tasks);
+  assert.deepEqual(s.calls, ['start']);
+});
+
+test('immediate exec submits to a running Studio and delivers its result without cron', async () => {
+  const s = setup();
+  s.setPhase('Running');
+  const tasks = [];
+  await webhook(messageRequest('/exec main pwd', 10), s.env, now,
+    { waitUntil: task => tasks.push(task) }, s.dependencies);
+  await Promise.all(tasks);
+  assert.deepEqual(s.calls, [{ command: 'pwd', id: '10:main' }]);
+  assert.match(s.messages[0], /shell command submitted/);
+});
+
+test('immediate work respects the runner lease and cron picks up saved commands', async () => {
+  const s = setup();
+  const store = new Store(new Database(s.env.DB));
+  await store.acquire('other-runner', now);
+  const tasks = [];
+  await webhook(messageRequest('/start_single main'), s.env, now,
+    { waitUntil: task => tasks.push(task) }, s.dependencies);
+  await Promise.all(tasks);
+  assert.deepEqual(s.calls, []);
+  assert.equal(await store.pendingJobs(), 1);
+  await store.release('other-runner');
+  await s.tick(now + 60000);
+  assert.deepEqual(s.calls, ['start']);
+});
+
+test('read-only replies and rejected webhooks do not schedule background work', async () => {
+  const s = setup();
+  const tasks = [];
+  const ctx = { waitUntil: task => tasks.push(task) };
+  for (const text of ['/help', '/list', '/tick', '/invalid']) {
+    await webhook(messageRequest(text), s.env, now, ctx, s.dependencies);
+  }
+  await webhook(messageRequest('/start_single main', 1, { from: { id: 7 } }), s.env, now, ctx, s.dependencies);
+  assert.equal(tasks.length, 0);
+});
+
+test('production fetch passes its execution context to immediate processing', async () => {
+  const s = setup();
+  const tasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true });
+  try {
+    assert.equal((await worker.fetch(messageRequest('/pause_all'), s.env,
+      { waitUntil: task => tasks.push(task) })).status, 200);
+    assert.equal(tasks.length, 1);
+    await Promise.all(tasks);
+    assert.equal(s.env.DB.sqlite.prepare('SELECT count(*) AS n FROM jobs WHERE done_at IS NOT NULL').get().n, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('exec queues raw shell text, starts compute and runs once without a configured workload', async () => {
+  const s = setup({ ...baseSettings, studios: { main: { ...baseSettings.studios.main, commandToRun: undefined } } });
+  const command = `printf '%s\\n' "it's  quoted"\npwd`;
+  const text = `/exec@mybot main ${command}`;
+  assert.equal((await (await s.send(text, 10)).json()).text, 'Queued exec: main.');
+  await s.send(text, 10);
+  assert.equal(s.env.DB.sqlite.prepare('SELECT count(*) AS n FROM jobs').get().n, 1);
+  assert.deepEqual(s.calls, []);
+  assert.equal(JSON.parse(s.env.DB.sqlite.prepare('SELECT options FROM jobs').get().options).command, command);
+  await s.tick();
+  assert.deepEqual(s.calls, ['start']);
+  s.setPhase('Running');
+  await s.tick(now + 60000);
+  await s.tick(now + 120000);
+  assert.deepEqual(s.calls, ['start', { command, id: '10:main' }]);
+  assert.equal(s.messages.at(-1), 'main: shell command submitted. Log: /studio/commands/job.log');
+  assert.equal(s.env.DB.sqlite.prepare('SELECT mode FROM studios').get().mode, 'off');
+});
+
+test('exec uses the same chat/user authorization and does not echo shell text in replies', async () => {
+  const s = setup();
+  const text = '/exec main echo PRIVATE_COMMAND';
+  for (const overrides of [{ chat: { id: 7 } }, { from: { id: 7 } }, { from: { id: 42, is_bot: true } }]) {
+    await webhook(messageRequest(text, 1, overrides), s.env, now);
+  }
+  const request = messageRequest(text);
+  request.headers.set('X-Telegram-Bot-Api-Secret-Token', 'wrong');
+  assert.equal((await webhook(request, s.env, now)).status, 403);
+  assert.equal(s.env.DB.calls, 0);
+  s.setPhase('Running');
+  assert.doesNotMatch((await (await s.send(text)).json()).text, /PRIVATE_COMMAND/);
+  await tick(s.env, now, { ...s.dependencies, fetcher: async () => Response.json({ ok: false }, { status: 429 }) });
+  await s.tick(now + 60000);
+  assert.equal(s.calls.length, 1);
+  assert.doesNotMatch(s.messages.at(-1), /PRIVATE_COMMAND/);
+});
+
+test('stop and pause cancel older queued shell commands before they can launch', async () => {
+  for (const action of ['stop', 'pause']) {
+    const s = setup();
+    s.setPhase('Running');
+    await s.send('/exec main echo should-not-run', 1);
+    await s.send(`/${action} main`, 2, now + 1000);
+    await s.tick(now + 60000);
+    await s.tick(now + 120000);
+    assert.deepEqual(s.calls, action === 'stop' ? ['stop'] : []);
+    assert.match(s.env.DB.sqlite.prepare("SELECT error FROM jobs WHERE id = '1:main'").get().error, /Cancelled/);
+  }
 });
 
 test('cron resumes waiting startup and submits detached training once ready', async () => {

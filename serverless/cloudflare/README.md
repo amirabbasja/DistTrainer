@@ -1,6 +1,6 @@
 # DistTrainer on Cloudflare Workers + D1
 
-This implementation receives Telegram webhooks in a Cloudflare Worker, saves queued commands and Lightning login state in D1, and processes work with a cron trigger every minute. Your PC can be switched off after setup. Training runs inside Lightning Studios.
+This implementation receives Telegram webhooks in a Cloudflare Worker, saves queued commands and Lightning login state in D1, and triggers immediate background processing for new commands. A minute cron handles follow-ups and recovery. Your PC can be switched off after setup. Training runs inside Lightning Studios.
 
 The independent [Telegram Serverless implementation](../telegram/README.md) remains available. Use a separate Telegram bot and separate Lightning login if you want both deployments active simultaneously.
 
@@ -111,7 +111,7 @@ Open the bot and send:
 /status_all
 ```
 
-A queued command is handled on a cron tick; cron configuration changes can take up to 15 minutes to propagate. Once the read-only check works, start/train only the Studios you intend to use:
+A queued command triggers immediate background processing; cron configuration changes can take up to 15 minutes to propagate. Once the read-only check works, start/train only the Studios you intend to use:
 
 ```text
 /start_single studio_1
@@ -136,6 +136,7 @@ Both slash commands and plain text work, including `/command@your_bot` in groups
 | `/keepalive STUDIO [train]`, `/keepalive_all [train]` | Enable automatic session recovery; optionally keep the command running too. |
 | `/pause STUDIO`, `/pause_all`, `/stop_training` | Disable recovery/cancel older launches; leave existing compute running. |
 | `/train_single STUDIO`, `/train_all`, `/train_multiple STUDIO ...` | Start compute if needed and submit the configured training command once. |
+| `/exec STUDIO COMMAND` | Start compute if needed and run an arbitrary shell command once. Reply includes its log path. |
 | `/tick` | Explain that this deployment already advances work on minute cron ticks. |
 
 Training accepts `forever`, `force_new_run`, and `force_config JSON`, for example:
@@ -148,6 +149,22 @@ Training accepts `forever`, `force_new_run`, and `force_config JSON`, for exampl
 
 `forever` enables persistent training recovery, including relaunch after successful completion. Use session-only recovery if successful completion should end training. Your workload must implement the `--forcenewrun` and `--forceconfig --config` flags if you use them. Grid search, training-image uploads, and result downloads remain in the original Node/Python implementation; they are not implemented by either serverless target.
 
+### Run arbitrary shell commands
+
+Send a command directly in Telegram:
+
+```text
+/exec studio_1 ls -lah
+/exec studio_1 cd my_project && bash scripts/prepare.sh
+/exec studio_1 python -c "print('hello from Telegram')"
+```
+
+Everything after the Studio alias is shell text; quotes, pipes, redirects, and multiline scripts are preserved. Send plain command text without Markdown backtick fences. Commands run with `bash -lc` from `/teamspace/studios/this_studio`, using the same configured chat and user allowlist as other controls. No `commandToRun` configuration or upload is required.
+
+The bot first replies `Queued exec: studio_1.` Once the Studio is ready, it submits the command detached and replies with the output log path, under `/teamspace/studios/this_studio/.disttrainer/STUDIO_ID/commands/`. Both stdout and stderr go to that file; output and exit status are not streamed back to Telegram. "Submitted" confirms launch, not successful completion. Open the log in your Studio to inspect the result.
+
+Each Telegram command is a separate one-off job. A receipt and per-job lock prevent a retry from launching it twice; independent commands can run alongside each other and training. `/exec` does not change the configured training command or enable recovery. A later `/pause` or `/stop` cancels older queued shell commands; `/pause` leaves commands already running alone, while `/stop` stops the Studio's compute.
+
 ## Response time and scheduled processing
 
 Cloudflare's scheduler is an automatic timer running on Cloudflare's servers. The `* * * * *` schedule in `wrangler.jsonc` triggers the bot every minute, even when your PC is switched off. Each scheduled run is a **cron tick**.
@@ -155,19 +172,19 @@ Cloudflare's scheduler is an automatic timer running on Cloudflare's servers. Th
 | Request | What to expect |
 | --- | --- |
 | `/help`, `/help training`, `/list` | Immediate reply, subject to normal network delays; no scheduled job is needed. |
-| Start, stop, status, training, keepalive, and pause commands | Prompt queued acknowledgment, followed by execution on a scheduled tick. With an idle queue, the first attempt normally begins within roughly one minute. |
-| Multiple queued actions or an all-Studio command | One queued job is attempted per tick. Backlogs and repeated startup checks can extend the wait across several minutes. |
+| Start, stop, status, training, shell, keepalive, and pause commands | Prompt queued acknowledgment and an immediate background processing attempt, without waiting for cron. |
+| Multiple queued actions or an all-Studio command | One queued job is attempted per invocation. An active runner or backlog can defer work to later invocations or minute cron ticks. |
 | Starting a stopped Studio | Lightning's boot time comes after the start request. A later tick checks whether the Studio is ready, so completion takes longer than the initial queue wait. |
 
-**"Queued" confirms that the bot saved your request, not that Lightning completed it.** For example, `/start_single studio_1` is saved first, a cron tick requests startup, Lightning boots the Studio, and a later tick checks readiness and reports the result. `Pending` means startup is still in progress. There is no exact completion-time guarantee; provider delays, retries, active leases, and notification delivery can add time.
+**"Queued" confirms that the bot saved your request, not that Lightning completed it.** For example, `/start_single studio_1` is saved first, the background runner requests startup, Lightning boots the Studio, and a later tick checks readiness and reports the result. `Pending` means startup is still in progress. There is no exact completion-time guarantee; provider delays, retries, active leases, and notification delivery can add time.
 
-The minute scheduler therefore adds latency to Studio-control actions in this implementation. `/tick` does not bypass that queue on Cloudflare; it explains the automatic schedule. This is a queue-design tradeoff that keeps each invocation's work bounded. A possible future improvement is to process user commands immediately and retain cron for startup follow-ups, retries, and keepalive checks. **Immediate execution is not implemented yet.**
+The webhook uses Cloudflare's execution context to start processing after persistence without waiting for Lightning before acknowledging Telegram. Saved work survives background failure; cron is the fallback. `/tick` explains the automatic minute schedule for remaining work.
 
 ## Reliability and free-plan limits
 
-Each tick processes at most one queued job, one due recovery check, and one saved notification. All-Studio commands fan out into per-Studio jobs, so ten targets may take ten ticks to begin processing. Pending startups retry after one minute; healthy recovery checks are eligible after five minutes, with actual delay depending on fleet size and backlog. A D1 lease prevents overlapping ticks; it expires after five minutes if a run crashes.
+Each immediate run or cron tick processes at most one queued job, one due recovery check, and one saved notification. All-Studio commands fan out into per-Studio jobs; only the first eligible job is attempted immediately, and remaining targets wait for later invocations or cron ticks. Pending startups retry after one minute; healthy recovery checks are eligible after five minutes, with actual delay depending on fleet size and backlog. A D1 lease prevents overlapping ticks; it expires after five minutes if a run crashes.
 
-Telegram update IDs deduplicate commands for seven days. Stop/pause jobs have priority and cancel older queued starts/training. One-off startup work times out after 30 minutes; provider failures back off and one-off jobs fail after three errors. Recovery continues retrying while enabled. Completed work and its saved reply commit in one SQL statement; delivery retries do not rerun the operation. A crash after a successful send can still duplicate a reply.
+Telegram update IDs deduplicate commands for seven days. Stop/pause jobs have priority and cancel older queued starts, training, and shell commands. One-off startup work times out after 30 minutes; provider failures back off and one-off jobs fail after three errors. Recovery continues retrying while enabled. Completed work and its saved reply commit in one SQL statement; delivery retries do not rerun the operation. A crash after a successful send can still duplicate a reply.
 
 Training uses Lightning's detached execute API, a remote `flock` lock, and file receipts. The workload survives the Worker invocation and logs to `/teamspace/studios/this_studio/.disttrainer/STUDIO_ID/training.log`. This lock does not detect manually launched training, and checkpoint recovery remains your workload's responsibility. The HTTP contracts follow lightning-sdk 2026.11.20 and may need updates if Lightning changes them.
 

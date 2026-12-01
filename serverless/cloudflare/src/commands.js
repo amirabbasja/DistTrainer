@@ -21,10 +21,16 @@ Manage your Lightning Studios.
 <b>Training</b>
 <code>/help training</code> — Training commands and options
 
+<b>Shell commands</b>
+<code>/exec STUDIO COMMAND</code> — Run a shell command once
+<code>/exec studio_1 ls -lah</code>
+<code>/exec studio_1 cd my_project &amp;&amp; bash setup.sh</code>
+Starts the Studio if needed. The bot replies with a log path; command output is saved there, not sent to chat.
+
 Replace STUDIO with a name from /list.
 Starting a Studio does not require a training command.
 
-Queued actions are processed every minute. A busy queue can take longer.`;
+Queued actions begin processing immediately. Startup follow-ups and retries run every minute. A busy queue can take longer.`;
 
 export const TRAINING_HELP = `<b>DistTrainer · Training</b>
 Requires <code>commandToRun</code> in your Studio configuration.
@@ -54,6 +60,16 @@ Use /help to return to Studio controls.`;
 export function parseCommand(text, studios) {
   const parts = text.trim().split(/\s+/);
   let action = parts.shift().replace(/^\//, "").split("@")[0].toLowerCase();
+  if (action === 'exec') {
+    // Parse the envelope separately: splitting/rejoining shell text changes
+    // quoted whitespace, multiline scripts, heredocs and line continuations.
+    const match = text.match(/^\s*\S+\s+(\S+)[ \t\r\n]([\s\S]*)$/);
+    if (!match || !match[2].trim()) throw new Error('Usage: /exec STUDIO COMMAND');
+    const [, name, command] = match;
+    if (!Object.hasOwn(studios, name)) throw new Error('Unknown or missing studio. Send /list.');
+    if (command.includes('\0')) throw new Error('Shell commands cannot contain null characters.');
+    return { action: 'exec', targets: [name], options: { command } };
+  }
   if (action === 'help' && parts.length === 1 && parts[0].toLowerCase() === 'training') {
     return { reply: TRAINING_HELP, parseMode: 'HTML' };
   }

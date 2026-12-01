@@ -34,5 +34,16 @@ try {
   });
   assert.equal(webhook.status, 200);
   assert.equal((await db.prepare('SELECT count(*) AS n FROM jobs').first()).n, 1);
-  console.log('Local Worker/D1 smoke passed: health, private login handoff, idempotency, and durable webhook queue.');
+  const command = `printf '%s\\n' "it's  quoted"\npwd`;
+  const doExec = () => mf.dispatchFetch('https://example.test/telegram', {
+    method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': webhookSecret },
+    body: JSON.stringify({ update_id: 2, message: { text: `/exec studio_1 ${command}`, chat: { id: settings.chatId }, from: { id: settings.allowedUserIds[0] } } }),
+  });
+  assert.equal((await (await doExec()).json()).text, 'Queued exec: studio_1.');
+  await doExec();
+  const shellJob = await db.prepare("SELECT action, options FROM jobs WHERE id = '2:studio_1'").first();
+  assert.equal(shellJob.action, 'exec');
+  assert.equal(JSON.parse(shellJob.options).command, command);
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM jobs').first()).n, 2);
+  console.log('Local Worker/D1 smoke passed: health, private login handoff, idempotency, and durable status/shell queues.');
 } finally { await mf.dispose(); }

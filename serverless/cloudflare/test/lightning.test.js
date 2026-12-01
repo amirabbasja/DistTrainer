@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { LightningClient, statusFromResponse, trainingCommand, shellQuote } from "../src/lightning.js";
+import { LightningClient, statusFromResponse, trainingCommand, executionCommand, shellQuote } from "../src/lightning.js";
 
 const resource = { apiKey: "service-key", teamspaceId: "team", studioId: "studio", commandToRun: "python train.py" };
 
@@ -45,6 +45,54 @@ test("expired credentials are refreshed once, and API bodies are not exposed", a
   });
   await assert.rejects(client.status(), error => error.message === "Lightning /codestatus: HTTP 403");
   assert.equal(exchanges, 2);
+});
+
+test('shell execution uses detached requests and reports a stable per-job log path', async () => {
+  const calls = [];
+  const client = new LightningClient({ ...resource, authMode: 'session' }, async (url, options) => {
+    calls.push({ url, ...options });
+    return Response.json({ sessionName: 'shell-session' });
+  }, { token: async () => 'session-token' });
+  const command = `printf '%s\\n' "it's  fine" | cat`;
+  const result = await client.execute(command, '1:main');
+  const directory = '/teamspace/studios/this_studio/.disttrainer/studio';
+  assert.deepEqual(result, { sessionName: 'shell-session', logPath: `${directory}/commands/313a6d61696e.log` });
+  assert.match(calls[0].url, /\/execute$/);
+  assert.deepEqual(JSON.parse(calls[0].body), { command: executionCommand(command, '313a6d61696e', directory), detached: true });
+  assert.equal(resource.commandToRun, 'python train.py');
+  const invalid = new LightningClient({ ...resource, authMode: 'session' }, async () => Response.json({}), { token: async () => 'token' });
+  await assert.rejects(invalid.execute(command, '1:main'), /did not return a detached command session/);
+});
+
+test('shell commands preserve scripts, capture stdout/stderr and deduplicate without the training lock', async () => {
+  const directory = await mkdtemp(`${tmpdir()}/disttrainer-exec-`);
+  const studioId = crypto.randomUUID();
+  const exec = promisify(execFile);
+  const command = `cat <<'EOF'\nit's  two spaces\nEOF\nprintf 'error output\\n' >&2\npwd\nsleep 0.1`;
+  const first = executionCommand(command, 'first', directory, directory);
+  const second = executionCommand('echo second', 'second', directory, directory);
+  const trainingLock = `/tmp/disttrainer-${studioId}.lock`;
+  const expectLog = async (receipt, expected) => {
+    const log = await readFile(`${directory}/commands/${receipt}.log`, 'utf8');
+    // Login-shell profiles may emit host diagnostics before the script runs.
+    // The script's complete output must appear exactly once, at the end.
+    assert.ok(log.endsWith(expected), log);
+    assert.equal(log.split(expected).length, 2);
+  };
+  try {
+    // Holding training's lock must not silently discard a shell command.
+    await exec('bash', ['-c', `exec 8>${shellQuote(trainingLock)}; flock -n 8; ${first}`]);
+    await Promise.all([exec('bash', ['-c', first]), exec('bash', ['-c', first]), exec('bash', ['-c', second])]);
+    await expectLog('first', `it's  two spaces\nerror output\n${directory}\n`);
+    await expectLog('second', 'second\n');
+    // Race duplicate first-time requests too; only one can execute the script.
+    const race = executionCommand(command, 'race', directory, directory);
+    await Promise.all([exec('bash', ['-c', race]), exec('bash', ['-c', race])]);
+    await expectLog('race', `it's  two spaces\nerror output\n${directory}\n`);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+    await rm(trainingLock, { force: true });
+  }
 });
 
 test("transitional status prefers new requested compute and waits for restoration", () => {

@@ -13,7 +13,7 @@ The repository supports two independent deployment targets:
 
 | Target | Code and setup | Execution | Database |
 | --- | --- | --- | --- |
-| **Cloudflare Workers + D1** | [`serverless/cloudflare/`](serverless/cloudflare/README.md) | Telegram webhooks save commands; a minute cron runs queued work and recovery automatically. | Cloudflare D1 SQLite |
+| **Cloudflare Workers + D1** | [`serverless/cloudflare/`](serverless/cloudflare/README.md) | Telegram webhooks save commands and trigger immediate processing; minute cron handles follow-ups and recovery. | Cloudflare D1 SQLite |
 | **Telegram Serverless** | [`serverless/telegram/`](serverless/telegram/README.md) | Telegram invokes JavaScript handlers; `/tick` advances waiting work. Unattended recovery needs an external scheduler. | Telegram's built-in SQLite |
 
 Choose Cloudflare while Telegram Serverless is unavailable. Both versions control Lightning Studios through HTTP and support a browser-approved Lightning login without an API key. Training runs in Lightning Studios. The local Python SDK is used only for initial login; its saved tokens are transferred into the chosen backend and refreshed there on demand.
@@ -25,17 +25,15 @@ Choose Cloudflare while Telegram Serverless is unavailable. Both versions contro
 3. Run `npm run configure` to generate `secrets.local.json` with random webhook/import secrets. Add your Telegram bot token to that private file, then rerun `npm run configure`.
 4. Run `npm run login` and `npm run db:create`. Put the returned database ID in `wrangler.jsonc`, then run `npm run db:migrate`, `npm run deploy`, and `npm run secrets`. Save the printed HTTPS `workers.dev` URL.
 5. Create the local login environment with `python3 -m venv .venv-lightning` and `.venv-lightning/bin/pip install lightning-sdk==2026.11.20`. Run `npm run lightning:login`, open the printed URL, and paste the returned code into the CLI terminal. Run `npm run lightning:import -- https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev` to transfer the dedicated login to D1.
-6. Run `npm run webhook -- set https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev`, then `npm run webhook -- info`. Send `/list` and `/status_all` in Telegram. Queued commands and recovery checks run on the configured minute cron; no external scheduler or always-on PC is required.
+6. Run `npm run webhook -- set https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev`, then `npm run webhook -- info`. Send `/list` and `/status_all` in Telegram. Commands trigger immediate processing; follow-ups and recovery checks run on the configured minute cron; no external scheduler or always-on PC is required.
 
 The [Cloudflare guide](serverless/cloudflare/README.md) includes complete commands, secrets, testing, free-plan limits, and troubleshooting.
 
 ### Cloudflare response time
 
-`/help`, `/help training`, and `/list` reply immediately, subject to normal network delays. Studio-control commands such as start, stop, status, training, and keepalive are saved to D1 and acknowledged promptly, then executed by Cloudflare's scheduler. The scheduler is a timer on Cloudflare's servers, configured to run every minute even when your PC is off.
+`/help`, `/help training`, and `/list` reply immediately. Studio-control commands are saved to D1 and acknowledged promptly, then immediately trigger background processing without waiting for the next cron tick. Your PC can stay switched off.
 
-"Processing starts on a minute cron tick" means the command is queued, not completed. With an idle queue, its first attempt normally begins within roughly one minute. Each tick attempts only one queued job, so a backlog or an all-Studio command can take longer. Lightning boot time, startup follow-up checks, and retries add further delay. A `Pending` status means the Studio is still starting, not that it is ready.
-
-This delay comes from the current queue design. Immediate execution of user commands, with the scheduler handling follow-ups and recovery, is a possible future improvement; it is not implemented yet. See the [detailed timing guide](serverless/cloudflare/README.md#response-time-and-scheduled-processing).
+"Queued" means saved, not completed. Each invocation attempts one queued job; an active runner, backlog, or all-Studio command can still delay individual jobs. Minute cron handles remaining queued work, startup follow-ups, retries, and recovery. Lightning boot time still applies. See the [detailed timing guide](serverless/cloudflare/README.md#response-time-and-scheduled-processing).
 
 ### Telegram Serverless setup
 
@@ -52,6 +50,8 @@ The [Telegram guide](serverless/telegram/README.md) includes complete commands a
 Use **separate dedicated Lightning logins for each active backend**. Refresh tokens rotate; copying one active login to both providers can revoke it. Each folder's login wrapper uses its own Git-ignored `.lightning-bot/` directory, and a confirmed import removes the local login file. Tokens are not sent through Telegram chat. If renewal becomes unsafe or the session expires, repeat the dedicated login/import flow.
 
 The bot's `/help` page groups Studio controls into readable sections; `/help training` shows training commands and advanced options. Both support `/list`, `/status STUDIO`, `/status_all`, `/start_single STUDIO`, `/start_all`, `/stop_single STUDIO`, `/stop_all`, `/train_single STUDIO`, `/train_all`, `/train_multiple STUDIO ...`, `/keepalive STUDIO [train]`, `/keepalive_all [train]`, `/pause STUDIO`, `/pause_all`, `/stop_training`, and `/help`. Training accepts `forever`, `force_new_run`, and `force_config JSON`. For session-only operation, omit `commandToRun` or leave it blank (whitespace-only also counts as unset). `/start_single`, `/start_all`, and session-only `/keepalive` work without a workload command; training commands and `keepalive ... train` require one. Recovery is opt-in. `/pause_all` leaves running compute alone; `/stop_all` also stops it. Grid search, training images, and result downloads remain in the original Node/Python implementation below.
+
+The Cloudflare bot additionally supports `/exec STUDIO COMMAND` for arbitrary one-off shell commands, for example `/exec studio_1 ls -lah`. It starts compute if needed, runs the command detached, and replies with a log path for stdout/stderr. Quotes and multiline scripts are preserved; no configured training command is required. See the [shell command guide](serverless/cloudflare/README.md#run-arbitrary-shell-commands).
 
 A Telegram bot has one active webhook receiver. To switch hosting, send `/pause_all` to the old deployment and wait for confirmation. Stop its external scheduler or Cloudflare cron before registering the other receiver. Do not keep the old polling bot running. Provider databases/queues/logins are independent and are not migrated automatically. Use separate Telegram bots and Lightning login sessions if both deployments must run simultaneously.
 

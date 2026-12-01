@@ -37,9 +37,7 @@ Then create `.venv-lightning`, install `lightning-sdk==2026.11.20`, run `npm run
 
 ### Cloudflare command delays
 
-Help and Studio listings respond immediately. Start/stop, status, training, and recovery-setting commands are acknowledged when saved, then processed by a timer on Cloudflare's servers every minute. With an idle queue, the first attempt normally begins within roughly one minute; only one queued job is attempted per tick, so busy queues and multi-Studio requests take longer. Lightning startup and subsequent checks add their own delay. The queued acknowledgment does not mean the operation has finished.
-
-The scheduler works with your PC switched off. This timing is a choice in the current implementation; immediate command execution is a possible future improvement, not current behavior. See [Cloudflare response times](cloudflare/README.md#response-time-and-scheduled-processing) for details.
+Help and Studio listings respond immediately. Studio-control commands are saved and acknowledged, then trigger immediate background processing. Each invocation attempts one queued job; an active runner, backlog, or multi-Studio request can still add delay. Minute cron handles remaining work, startup follow-ups, retries, and recovery with your PC switched off. Lightning startup time still applies. The queued acknowledgment does not mean the operation has finished. See [Cloudflare response times](cloudflare/README.md#response-time-and-scheduled-processing).
 
 ## Telegram sequence
 

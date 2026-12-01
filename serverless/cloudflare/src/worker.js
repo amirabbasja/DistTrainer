@@ -43,7 +43,7 @@ function reply(text, chatId, parseMode) {
   return Response.json({ method: 'sendMessage', chat_id: chatId, text, ...(parseMode ? { parse_mode: parseMode } : {}) });
 }
 
-export async function webhook(request, env, now = Date.now()) {
+export async function webhook(request, env, now = Date.now(), ctx, dependencies = {}) {
   if (!equalSecret(request.headers.get('X-Telegram-Bot-Api-Secret-Token'), env.TELEGRAM_WEBHOOK_SECRET)) {
     return new Response('Forbidden', { status: 403 });
   }
@@ -62,10 +62,14 @@ export async function webhook(request, env, now = Date.now()) {
   catch (error) { return reply(error.message, config.chatId); }
   if (command.reply) return reply(command.reply, config.chatId, command.parseMode);
   if (command.tick) return reply('Saved work is processed automatically on minute cron ticks.', config.chatId);
-  // Acknowledge only after saving the command; no slow Lightning calls occur
-  // inside the Telegram webhook request.
+  // Persist before acknowledging. Background work starts immediately without
+  // making Telegram wait for Lightning; cron remains the durable fallback.
   await new Store(new Database(env.DB)).enqueue(command, update.update_id, now);
-  return reply(`Queued ${command.action}: ${command.targets.join(', ')}. Processing starts on a minute cron tick.`, config.chatId);
+  if (ctx) ctx.waitUntil(tick(env, now, dependencies).catch(() => {
+    // The saved job survives invocation failure and will be retried by cron.
+    console.error('Immediate command processing failed; saved work will retry on scheduled ticks');
+  }));
+  return reply(`Queued ${command.action}: ${command.targets.join(', ')}.`, config.chatId);
 }
 
 export async function importLogin(request, env, now = Date.now()) {
@@ -133,13 +137,13 @@ export async function tick(env, now = Date.now(), dependencies = {}) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
     if (path === '/health' && request.method === 'GET') return Response.json({ ok: true });
     if (!['/telegram', '/admin/lightning/import'].includes(path)) return new Response('Not found', { status: 404 });
     if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
     try {
-      return await (path === '/telegram' ? webhook(request, env) : importLogin(request, env));
+      return await (path === '/telegram' ? webhook(request, env, Date.now(), ctx) : importLogin(request, env));
     } catch {
       console.error('Request failed; check configuration and D1 migration');
       return new Response('Service unavailable', { status: 503 });

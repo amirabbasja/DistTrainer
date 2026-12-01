@@ -18,6 +18,26 @@ exec bash -lc ${shellQuote(studio.commandToRun)} >>${shellQuote(directory + "/tr
   return `bash -lc ${shellQuote(script)}`;
 }
 
+export function executionCommand(command, receipt, directory, workingDirectory = '/teamspace/studios/this_studio') {
+  // Use a per-job lock: shell commands can run alongside training and each
+  // other, but an ambiguous HTTP response must not launch the same job twice.
+  const script = `set -eu
+mkdir -p ${shellQuote(directory + '/receipts')} ${shellQuote(directory + '/commands')}
+exec 9>${shellQuote(directory + '/commands/' + receipt + '.lock')}
+if ! flock -n 9; then exit 0; fi
+if [ -f ${shellQuote(directory + '/receipts/exec-' + receipt)} ]; then exit 0; fi
+cd ${shellQuote(workingDirectory)}
+touch ${shellQuote(directory + '/receipts/exec-' + receipt)}
+exec bash -lc ${shellQuote(command)} >>${shellQuote(directory + '/commands/' + receipt + '.log')} 2>&1`;
+  return `bash -lc ${shellQuote(script)}`;
+}
+
+// Job IDs are internally generated ASCII. Hex encoding is deterministic across
+// cold invocations and keeps receipts/logs a single safe file name.
+function jobReceipt(id) {
+  return Array.from(id, char => char.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+}
+
 export function statusFromResponse(body) {
   const inUse = body.inUse;
   const requested = body.requested;
@@ -91,12 +111,19 @@ export class LightningClient {
     let command = this.studio.commandToRun;
     if (options.forceNewRun) command += " --forcenewrun";
     if (Object.hasOwn(options, "config")) command += ` --forceconfig --config ${shellQuote(JSON.stringify(options.config))}`;
-    // IDs are internally generated ASCII. Hex encoding is deterministic across
-    // cold invocations and keeps the receipt a single safe file name, without
-    // relying on undocumented Web Crypto or Node globals in the V8 sandbox.
-    const receipt = Array.from(id, char => char.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+    return this.submit(trainingCommand({ ...this.studio, commandToRun: command }, jobReceipt(id)));
+  }
+
+  async execute(command, id) {
+    const receipt = jobReceipt(id);
+    const directory = `/teamspace/studios/this_studio/.disttrainer/${this.studio.studioId}`;
+    const sessionName = await this.submit(executionCommand(command, receipt, directory));
+    return { sessionName, logPath: `${directory}/commands/${receipt}.log` };
+  }
+
+  async submit(command) {
     const result = await this.request("/execute", "POST", {
-      command: trainingCommand({ ...this.studio, commandToRun: command }, receipt),
+      command,
       detached: true
     });
     if (!result.sessionName) throw new Error("Lightning did not return a detached command session");

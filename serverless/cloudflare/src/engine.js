@@ -30,7 +30,7 @@ export async function processJob(job, config, store, now, clientFactory) {
       state.options = "{}";
       await store.save(state);
       await store.cancelEarlier(job, now);
-      if (job.action === "pause") return store.finish(job, `${job.studio}: recovery paused; older queued starts/training cancelled.`, now);
+      if (job.action === "pause") return store.finish(job, `${job.studio}: recovery paused; older queued starts/commands cancelled.`, now);
       const client = clientFactory(studio);
       const status = await client.status();
       if (["Running", "Pending"].includes(status.phase)) await client.stop();
@@ -57,6 +57,10 @@ export async function processJob(job, config, store, now, clientFactory) {
     const result = await ensureRunning(client, state);
     await store.save(state);
     if (!result.ready) return store.defer(job, now);
+    if (job.action === "exec") {
+      const { logPath } = await client.execute(options.command, job.id);
+      return store.finish(job, `${job.studio}: shell command submitted. Log: ${logPath}`, now);
+    }
     if (job.action === "train") await client.train(options, job.id);
     return store.finish(job, `${job.studio}: ${job.action === "train" ? "training command submitted in the Studio" : "running"}.`, now);
   } catch (error) {
