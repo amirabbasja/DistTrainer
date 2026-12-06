@@ -5,6 +5,7 @@ import { Store } from './store.js';
 import { LightningClient } from './lightning.js';
 import { SessionAuth, importSession } from './session.js';
 import { processJob, reconcile } from './engine.js';
+import { notificationMessages } from './messages.js';
 
 export function loadSettings(env) {
   if (!env.BOT_CONFIG) throw new Error('Missing bot configuration');
@@ -125,7 +126,9 @@ export async function tick(env, now = Date.now(), dependencies = {}) {
     const item = await store.nextNotification(now);
     if (item) {
       try {
-        await telegramAPI(env, boundedFetch).sendMessage({ chat_id: config.chatId, text: item.message });
+        for (const message of notificationMessages(item, config.chatId)) {
+          await telegramAPI(env, boundedFetch).sendMessage(message);
+        }
         await store.sent(item);
       } catch { await store.retryNotification(item, now); }
     }

@@ -115,10 +115,13 @@ Slash-prefixed commands, plain text, and `/command@your_bot` work.
 | `/help`, `/start` | Show formatted Studio controls. |
 | `/help training` | Show training commands and advanced options. |
 | `/list` | List Studio aliases. |
-| `/status STUDIO`, `/status_all` | Show all requested Studios in one result, including keepalive, command configuration, and startup command activation. |
+| `/status STUDIO`, `/status_all` | Show requested Studios, including keepalive, command configuration, startup command activation, and saved notes in italics. Long results are split to fit Telegram's message limit. |
+| `/note STUDIO TEXT` | Add or replace the Studio's saved status note (up to 1000 characters; multiple lines supported). |
+| `/note_delete STUDIO` | Delete the Studio's saved note. |
 | `/startup_cmd_on STUDIO`, `/startup_cmd_on_all` | Enable the configured `commandToRun` once after each bot-managed startup. |
 | `/startup_cmd_off STUDIO`, `/startup_cmd_off_all` | Disable automatic command launches while keeping session keepalive unchanged; current work continues. |
 | `/start_single STUDIO`, `/start_all` | Request compute startup once. |
+| `/restart STUDIO`, `/restart_single STUDIO`, `/restart_all` | Restart running Studios, preserving recovery and startup command settings; stopped Studios stay stopped. |
 | `/stop_single STUDIO`, `/stop_all` | Disable recovery, cancel older starts/training, and stop compute. |
 | `/keepalive STUDIO`, `/keepalive_all` | Save session recovery; check when invoked. |
 | `/keepalive STUDIO train`, `/keepalive_all train` | Also relaunch `commandToRun` when it exits, on subsequent checks. |
@@ -126,7 +129,11 @@ Slash-prefixed commands, plain text, and `/command@your_bot` work.
 | `/train_single STUDIO`, `/train_all`, `/train_multiple STUDIO ...` | Start compute if needed, then submit training once. |
 | `/tick` | Advance pending commands, due recovery checks, and saved replies. |
 
+Restart stops active compute, waits for shutdown, then starts it again. It cancels older queued launches, keeps saved notes and recovery/startup settings, and runs an enabled startup command after the new session is ready. A stopped Studio is left alone by the restart command. `/stop` or `/pause` cancels a pending restart. Restart follow-ups use the same scheduled ticks as startup.
+
 Startup command activation is saved independently of Studio keepalive and survives `/pause` and `/stop`. It is off by default; `keepalive ... train` also enables it. `/startup_cmd_on` requires a configured command and takes effect on the next bot-managed start; it does not launch a command immediately. `/startup_cmd_off` also turns training recovery into session-only recovery. Explicit `/train_*` commands still run on request. Unlike training recovery, startup-only activation does not relaunch a command after it finishes.
+
+Send `/note studio_acc0 Training the baseline model`, then `/status studio_acc0` or `/status_all` to see the note in italics. Send another `/note studio_acc0 TEXT` to replace it, or `/note_delete studio_acc0` to remove it. Notes are plain text, so characters such as `<`, `&`, and `_` display literally. Notes persist in the database across invocations, `/pause`, and `/stop`, and use the existing schema without a migration. The configured chat and user allowlist also apply to note commands; saving or deleting a note does not contact Lightning.
 
 Training accepts `forever`, `force_new_run`, and `force_config JSON`:
 
@@ -158,6 +165,8 @@ Up to ten Studios are accepted to bound work. Each invocation processes at most 
 Update IDs deduplicate queued commands for seven days. A persistent five-minute lease serializes runners; a crashed runner's lease eventually expires. Stop/pause jobs take priority over older waiting launches. Completion and its saved reply are written atomically in one SQL statement. Delivery failures retry without re-executing the operation; a crash immediately after a successful send can still duplicate a reply.
 
 Training uses Lightning's detached execute API, remote file receipts, and `flock` to avoid overlapping Worker/bot-managed commands. The shell wrapper and Python workload execute on the Studio, never in Telegram's JavaScript runtime. Logs append to `/teamspace/studios/this_studio/.disttrainer/STUDIO_ID/training.log`. Manually started training is not detected by this lock, and checkpoint recovery is your script's responsibility.
+
+If the bot reports **Studio is running, but startup command submission failed** with `Lightning /execute: HTTP 403`, compute has started, but Lightning denied the command request. Check the configured session's account and its command execution access to that Studio. A successful start/status request does not establish command execution access; token renewal does not grant missing permissions. If the wrong account was imported, repeat the dedicated login/import flow with the correct account and configured session ID. After access is restored, resend `/start_single STUDIO` and use `/tick` to advance waiting work. The bot retains the pending startup command's receipt so it can retry without restarting compute; `/status STUDIO` includes the command error until a start or command submission succeeds.
 
 The Lightning HTTP adapter preserves the contracts used by lightning-sdk 2026.11.20. Changes to those underlying APIs may require adapter updates. Lightning compute follows your Lightning plan. Telegram Serverless quotas/pricing and live credentials have not been validated by the local test suite.
 

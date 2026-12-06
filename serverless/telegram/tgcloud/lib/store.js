@@ -24,8 +24,14 @@ export class Store {
     return this.db.run(sql`UPDATE locks SET expires_at = 0 WHERE name = 'runner' AND owner = ${owner}`);
   }
   async nextJob(now) {
-    return this.db.get(sql`SELECT * FROM jobs WHERE done_at IS NULL AND available_at <= ${now}
-      ORDER BY CASE WHEN action IN ('stop', 'pause') THEN 0 ELSE 1 END, created_at, id LIMIT 1`);
+    return this.db.get(sql`SELECT * FROM jobs AS candidate WHERE done_at IS NULL AND available_at <= ${now}
+      AND (action NOT IN ('start', 'train', 'keepalive', 'exec', 'restart') OR NOT EXISTS (
+        SELECT 1 FROM jobs AS earlier WHERE earlier.studio = candidate.studio
+        AND earlier.action = 'restart' AND earlier.done_at IS NULL
+        AND (earlier.created_at < candidate.created_at
+          OR (earlier.created_at = candidate.created_at AND earlier.id < candidate.id))))
+      ORDER BY CASE WHEN action IN ('stop', 'pause') THEN 0 WHEN action = 'restart' THEN 1 ELSE 2 END,
+        created_at, id LIMIT 1`);
   }
   async pendingJobs() {
     return (await this.db.get(sql`SELECT count(*) AS count FROM jobs WHERE done_at IS NULL`)).count;
@@ -42,12 +48,17 @@ export class Store {
       next_check=excluded.next_check, last_status=excluded.last_status, failures=excluded.failures, last_error=excluded.last_error`);
   }
   async dueState(now) {
-    return this.db.get(sql`SELECT * FROM studios WHERE mode != 'off' AND next_check <= ${now} ORDER BY next_check, name LIMIT 1`);
+    return this.db.get(sql`SELECT * FROM studios WHERE mode != 'off' AND next_check <= ${now}
+      AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.studio = studios.name AND action = 'restart' AND done_at IS NULL)
+      ORDER BY next_check, name LIMIT 1`);
   }
   async cancelEarlier(job, now) {
-    return this.db.run(sql`UPDATE jobs SET done_at = ${now}, error = 'Cancelled by pause/stop', notified = 1
+    return this.db.run(sql`UPDATE jobs SET done_at = ${now}, error = ${`Cancelled by ${job.action}`}, notified = 1
       WHERE studio = ${job.studio} AND id != ${job.id} AND done_at IS NULL AND created_at <= ${job.created_at}
-      AND action IN ('start', 'train', 'keepalive')`);
+      AND action IN ('start', 'train', 'keepalive', 'restart')`);
+  }
+  async saveJobOptions(job, options) {
+    return this.db.run(sql`UPDATE jobs SET options = ${JSON.stringify(options)} WHERE id = ${job.id}`);
   }
   async finish(job, message, now, error = null) {
     // Result and completion commit in ONE statement: no unsupported transaction

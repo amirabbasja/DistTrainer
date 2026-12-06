@@ -6,9 +6,16 @@ Manage your Lightning Studios.
 <code>/status STUDIO</code> — Check one Studio
 <code>/status_all</code> — Check all Studios in one result
 
+<b>Notes</b>
+<code>/note STUDIO TEXT</code> — Add or replace its status note
+<code>/note_delete STUDIO</code> — Delete its note
+Notes appear in italics in status replies. Up to 1000 characters; multiple lines are supported.
+
 <b>Start &amp; stop</b>
 <code>/start_single STUDIO</code> — Start a Studio
 <code>/start_all</code> — Start all Studios
+<code>/restart STUDIO</code> — Restart a running Studio
+<code>/restart_all</code> — Restart all running Studios
 <code>/stop_single STUDIO</code> — Stop a Studio and disable recovery
 <code>/stop_all</code> — Stop all and disable recovery
 
@@ -65,6 +72,17 @@ Use /help to return to Studio controls.`;
 export function parseCommand(text, studios) {
   const parts = text.trim().split(/\s+/);
   let action = parts.shift().replace(/^\//, "").split("@")[0].toLowerCase();
+  if (action === 'note' || action === 'note_delete') {
+    const usage = action === 'note' ? '/note STUDIO TEXT' : '/note_delete STUDIO';
+    const match = action === 'note'
+      ? text.trim().match(/^\S+\s+(\S+)\s+([\s\S]+)$/)
+      : text.trim().match(/^\S+\s+(\S+)$/);
+    if (!match) throw new Error(`Usage: ${usage}`);
+    const [, name, note] = match;
+    if (!Object.hasOwn(studios, name)) throw new Error('Unknown or missing studio. Send /list.');
+    if (note?.length > 1000) throw new Error('Notes can contain at most 1000 characters.');
+    return { action, targets: [name], options: action === 'note' ? { note } : {} };
+  }
   if (action === 'exec') {
     // Parse the envelope separately: splitting/rejoining shell text changes
     // quoted whitespace, multiline scripts, heredocs and line continuations.
@@ -81,7 +99,7 @@ export function parseCommand(text, studios) {
   if (["help", "start"].includes(action) && !parts.length) return { reply: HELP, parseMode: 'HTML' };
   if (action === "list") return { reply: `Available studios:\n${Object.keys(studios).join("\n")}` };
   if (action === "tick" && !parts.length) return { tick: true };
-  if (["start", "stop"].includes(action) && parts[0] === "single") parts.shift();
+  if (["start", "stop", "restart"].includes(action) && parts[0] === "single") parts.shift();
   if (action === "stop_training") action = "pause_all";
   let targets;
   if (action.endsWith("_all")) {
@@ -95,7 +113,7 @@ export function parseCommand(text, studios) {
     action = action.replace(/_single$/, "");
     targets = [parts.shift()];
   }
-  if (!["status", "start", "stop", "keepalive", "pause", "train", "startup_cmd_on", "startup_cmd_off"].includes(action)) throw new Error("Unknown command. Send /help.");
+  if (!["status", "start", "stop", "restart", "keepalive", "pause", "train", "startup_cmd_on", "startup_cmd_off"].includes(action)) throw new Error("Unknown command. Send /help.");
   if (!targets.length || targets.some(name => !Object.hasOwn(studios, name))) throw new Error("Unknown or missing studio. Send /list.");
   targets = [...new Set(targets)];
   const options = {};

@@ -370,6 +370,55 @@ test('startup commands run once per start and can be disabled independently of k
   assert.equal(s.calls.filter(call => typeof call === 'object').length, 2);
 });
 
+test('denied startup commands report running compute and can be retried after access is restored', async () => {
+  const s = setup();
+  await s.send('/startup_cmd_on main', 101);
+  await s.tick();
+  await s.send('/start_single main', 102, now + 1000);
+  await s.tick(now + 1000);
+  s.setPhase('Running');
+  const receipts = [];
+  s.client.train = async (options, id) => {
+    receipts.push(id);
+    throw new Error('Lightning /execute: HTTP 403');
+  };
+  for (const delay of [61000, 121000, 241000]) await s.tick(now + delay);
+  const job = s.env.DB.sqlite.prepare("SELECT * FROM jobs WHERE id = '102:main'").get();
+  assert.match(job.error, /command execution denied/);
+  assert.match(job.message, /Studio is running, but startup command submission failed/);
+  assert.match(job.message, /Check the configured Lightning login and its Studio permissions/);
+  assert.doesNotMatch(job.message, /start failed/);
+  assert.equal(receipts.length, 3);
+  assert.equal(new Set(receipts).size, 1);
+  let state = s.env.DB.sqlite.prepare("SELECT * FROM studios WHERE name = 'main'").get();
+  assert.equal(state.last_status, 'Running');
+  assert.match(state.last_error, /startup command submission failed/);
+  assert.equal(JSON.parse(state.options).startupRunId, receipts[0]);
+  s.client.train = async (options, id) => receipts.push(id);
+  await s.send('/start_single main', 103, now + 300000);
+  await s.tick(now + 300000);
+  assert.match(s.messages.at(-1), /main: running/);
+  assert.equal(receipts.length, 4);
+  assert.equal(new Set(receipts).size, 1);
+  assert.deepEqual(s.calls, ['start']);
+  state = s.env.DB.sqlite.prepare("SELECT * FROM studios WHERE name = 'main'").get();
+  assert.equal(state.last_error, null);
+  assert.equal(JSON.parse(state.options).startupRunId, undefined);
+});
+
+test('training and shell submission failures identify the command stage', async () => {
+  for (const [command, label] of [['/train_single main', 'training'], ['/exec main echo hello', 'shell']]) {
+    const s = setup();
+    s.setPhase('Running');
+    s.client.train = s.client.execute = async () => { throw new Error('Lightning /execute: HTTP 403'); };
+    await s.send(command);
+    for (const delay of [0, 60000, 180000]) await s.tick(now + delay);
+    assert.match(s.messages.at(-1), new RegExp(`Studio is running, but ${label} command submission failed`));
+    assert.match(s.messages.at(-1), /Check the configured Lightning login and its Studio permissions/);
+    assert.deepEqual(s.calls, []);
+  }
+});
+
 test('startup command toggles validate configuration and preserve the setting through pause', async () => {
   const s = setup();
   await s.send('/startup_cmd_on_all', 201, now);

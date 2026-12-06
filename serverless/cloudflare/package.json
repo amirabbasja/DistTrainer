@@ -17,7 +17,8 @@
     "db:migrate": "wrangler d1 migrations apply disttrainer-cloudflare --remote",
     "webhook": "node scripts/webhook.mjs",
     "lightning:login": "node scripts/lightning-login.mjs",
-    "lightning:import": "node scripts/lightning-import.mjs"
+    "lightning:import": "node scripts/lightning-import.mjs",
+    "lightning:relogin": "node scripts/lightning-relogin.mjs"
   },
   "devDependencies": { "wrangler": "^4.0.0" }
 }

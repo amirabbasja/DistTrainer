@@ -95,6 +95,24 @@ After confirmed storage, the local login file is removed without logging out, wh
 
 The backend refreshes tokens on demand, atomically claiming refresh ownership and saving each replacement pair. An interrupted or ambiguous refresh stops using that session instead of retrying a potentially consumed refresh token. If renewal fails, repeat the dedicated login/import flow. An interrupted cron's five-minute lease must expire before replacement import can proceed. No automatic browser login is attempted in the Worker.
 
+### Log in again with one command
+
+Once the bot's webhook is registered, you do not need to remember the Worker URL:
+
+```bash
+npm run lightning:relogin -- research
+```
+
+Replace `research` with the configured `sessionId` (for example, `acc2`). The command finds the Worker URL through Telegram's existing webhook, starts the usual manual browser login, and imports the new login into that session after you paste the code into the terminal. Use the Lightning account that owns the session's Studio. The browser sign-in remains manual; there is no new Worker deployment.
+
+If you already completed `npm run lightning:login`, just import it:
+
+```bash
+npm run lightning:import -- research
+```
+
+With a single configured session, you can omit the session name. With several sessions, specify one; a configured `default` session is used when the name is omitted. Discovery requires the existing webhook to be an HTTPS `workers.dev` URL ending in `/telegram`. For a first import before webhook registration, or when moving between deployments, use the explicit Worker URL form above. To print the registered URL yourself, run `npm run webhook -- info`.
+
 ## 4. Connect Telegram and verify
 
 Stop any original polling bot using this token. If moving from another deployment, first send `/pause_all` to it, wait for confirmation, and disable its cron/external scheduler. Changing the webhook does not stop the old backend's recovery activity.
@@ -130,10 +148,13 @@ Both slash commands and plain text work, including `/command@your_bot` in groups
 | `/help`, `/start` | Show formatted Studio controls. |
 | `/help training` | Show training commands and advanced options. |
 | `/list` | List Studio aliases. |
-| `/status STUDIO`, `/status_all` | Show all requested Studios in one result, including keepalive, command configuration, and startup command activation. |
+| `/status STUDIO`, `/status_all` | Show requested Studios, including keepalive, command configuration, startup command activation, and saved notes in italics. Long results are split to fit Telegram's message limit. |
+| `/note STUDIO TEXT` | Add or replace the Studio's saved status note (up to 1000 characters; multiple lines supported). |
+| `/note_delete STUDIO` | Delete the Studio's saved note. |
 | `/startup_cmd_on STUDIO`, `/startup_cmd_on_all` | Enable the configured `commandToRun` once after each bot-managed startup. |
 | `/startup_cmd_off STUDIO`, `/startup_cmd_off_all` | Disable automatic command launches while keeping session keepalive unchanged; current work continues. |
 | `/start_single STUDIO`, `/start_all` | Request a one-off compute start. |
+| `/restart STUDIO`, `/restart_single STUDIO`, `/restart_all` | Restart running Studios, preserving recovery and startup command settings; stopped Studios stay stopped. |
 | `/stop_single STUDIO`, `/stop_all` | Disable recovery, cancel older launches, and stop compute. |
 | `/keepalive STUDIO [train]`, `/keepalive_all [train]` | Enable automatic session recovery; optionally keep the command running too. |
 | `/pause STUDIO`, `/pause_all`, `/stop_training` | Disable recovery/cancel older launches; leave existing compute running. |
@@ -141,7 +162,11 @@ Both slash commands and plain text work, including `/command@your_bot` in groups
 | `/exec STUDIO COMMAND` | Start compute if needed and run an arbitrary shell command once. Reply includes its log path. |
 | `/tick` | Explain that this deployment already advances work on minute cron ticks. |
 
+Restart stops active compute, waits for shutdown, then starts it again. It cancels older queued launches, keeps saved notes and recovery/startup settings, and runs an enabled startup command after the new session is ready. A stopped Studio is left alone by the restart command. `/stop` or `/pause` cancels a pending restart. Restart follow-ups use the same scheduled ticks as startup.
+
 Startup command activation is saved independently of Studio keepalive and survives `/pause` and `/stop`. It is off by default; `keepalive ... train` also enables it. `/startup_cmd_on` requires a configured command and takes effect on the next bot-managed start; it does not launch a command immediately. `/startup_cmd_off` also turns training recovery into session-only recovery. Explicit `/train_*` commands still run on request. Unlike training recovery, startup-only activation does not relaunch a command after it finishes.
+
+Send `/note studio_acc0 Training the baseline model`, then `/status studio_acc0` or `/status_all` to see the note in italics. Send another `/note studio_acc0 TEXT` to replace it, or `/note_delete studio_acc0` to remove it. Notes are plain text, so characters such as `<`, `&`, and `_` display literally. Notes persist in D1 across worker restarts, `/pause`, and `/stop`, and use the existing schema without a migration. The configured chat and user allowlist also apply to note commands; saving or deleting a note does not contact Lightning.
 
 Training accepts `forever`, `force_new_run`, and `force_config JSON`, for example:
 
@@ -214,5 +239,9 @@ npm run webhook -- info
 ```
 
 If `npm run secrets` fails before contacting Cloudflare, it now identifies the invalid local file/field without printing its values. A blank `commandToRun` is valid for session-only operation. If commands stay queued, check cron propagation/configuration, the remote D1 migration, uploaded secrets, and Free-plan usage limits. A generic import failure can mean a missing migration, mismatched import secret, expired login, or active runner lease. The helper retains the local login file until confirmation. Re-login/import if the bot reports unsafe renewal; do not share raw tokens or request bodies to troubleshoot.
+
+If the bot reports **Studio is running, but startup command submission failed** with `Lightning /execute: HTTP 403`, compute has started, but Lightning denied the command request. Check that the configured session belongs to the intended account and that this account can execute commands in that Studio. A successful status/start request does not establish command execution access. Refreshing a token does not grant missing permissions. If the wrong account was imported, run `npm run lightning:relogin -- SESSION_ID` with the correct account, using the Studio's configured `sessionId`.
+
+After command access is restored, send `/start_single STUDIO` again. The bot retains the pending startup command's receipt and retries it on the already-running Studio. `/status STUDIO` includes the command error until a start or command submission succeeds. For `/exec` or `/train_single` failures, resend the corresponding command after fixing access.
 
 To disconnect, send `/pause_all`, wait for confirmation, disable the cron trigger, and run `npm run webhook -- delete`. Deleting only the webhook leaves cron recovery running. Provider queues/databases are independent; this setup creates a new database and does not migrate the old root-level Cloudflare implementation or the Telegram database automatically.
