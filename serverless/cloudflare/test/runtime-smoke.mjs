@@ -98,5 +98,26 @@ try {
   assert.deepEqual(await (await agentPost('poll', heartbeat)).json(), { command: null });
   assert.equal(JSON.parse((await db.prepare("SELECT result_json FROM training_commands WHERE id = 'tg-101'").first()).result_json).status, 'indeterminate');
   assert.equal((await db.prepare('SELECT count(*) AS n FROM training_commands').first()).n, 1);
+  const trainingPath = 'https://example.test/api/studios/studio_1/training';
+  const webRequest = { agentId: 'runtime-agent', action: 'set', args: { key: 'learning_rate', value: 0.001 }, requestId: crypto.randomUUID() };
+  const queueFromWeb = () => mf.dispatchFetch(trainingPath, {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.test', 'Content-Type': 'application/json' }, body: JSON.stringify(webRequest),
+  });
+  const webTraining = await queueFromWeb();
+  assert.equal(webTraining.status, 202);
+  const webTrainingId = (await webTraining.json()).id;
+  assert.equal((await (await queueFromWeb()).json()).id, webTrainingId);
+  const agentView = await (await mf.dispatchFetch(trainingPath, { headers: { Cookie: cookie } })).json();
+  assert.equal(agentView.agent.id, 'runtime-agent');
+  assert.equal(agentView.commands.length, 2);
+  assert.doesNotMatch(JSON.stringify(agentView), /token_sha256|isolated-runtime-agent-token/);
+  const webDelivery = (await (await agentPost('poll', heartbeat)).json()).command;
+  assert.equal(webDelivery.id, webTrainingId);
+  assert.deepEqual(webDelivery.args, webRequest.args);
+  const webResult = { status: 'succeeded', exit_code: 0, output: 'Config saved', truncated: false };
+  assert.equal((await agentPost(`commands/${webTrainingId}/result`, webResult)).status, 200);
+  const savedWebResult = await (await mf.dispatchFetch(`${trainingPath}/${webTrainingId}`, { headers: { Cookie: cookie } })).json();
+  assert.deepEqual(savedWebResult.result, webResult);
+  assert.equal((await db.prepare('SELECT notified FROM training_commands WHERE id = ?').bind(webTrainingId).first()).notified, 1);
   console.log('Local Worker/D1 smoke passed: dashboard, private Lightning login, studio queues, agent bearer auth, Telegram routing, immutable redelivery, and durable idempotent results. All outbound calls blocked.');
 } finally { await mf.dispose(); }

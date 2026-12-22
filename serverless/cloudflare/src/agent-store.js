@@ -71,7 +71,7 @@ export class AgentStore {
     const row = await this.db.get(sql`UPDATE training_commands SET first_delivery = COALESCE(first_delivery, ${now}),
       last_delivery = ${now}, deliveries = deliveries + 1 WHERE id = (
         SELECT id FROM training_commands WHERE agent_id = ${id} AND completed_at IS NULL
-        ORDER BY created_at, update_id LIMIT 1
+        ORDER BY created_at, CASE WHEN update_id < 0 THEN -update_id ELSE update_id END LIMIT 1
       ) AND (first_delivery IS NOT NULL OR (expires_at > ${Math.floor(now / 1000)}
         AND action IN (SELECT value FROM json_each(${JSON.stringify(capabilities)})))) RETURNING command_json`);
     return row ? JSON.parse(row.command_json) : null;

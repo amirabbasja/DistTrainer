@@ -166,6 +166,9 @@ export async function dashboard(request, env, ctx, dependencies) {
       if ((action === 'exec' || agent.last_seen !== null) && !JSON.parse(agent.capabilities).includes(action)) throw new FileError(`Agent does not advertise ${action}.`);
       if ((await db.get(sql`SELECT count(*) AS n FROM training_commands WHERE completed_at IS NULL`)).n >= 100) return problem('The agent queue is full. Wait for pending work to finish.', 429);
       const item = await agents.enqueueWeb(agent, action, args, input.requestId, now);
+      if (item.agent_id !== agent.id || item.action !== action || JSON.stringify(JSON.parse(item.command_json).args) !== JSON.stringify(args)) {
+        return problem('This request ID already belongs to a different command.', 409);
+      }
       return json({ ...publicTrainingCommand(item, true), queued: true }, 202);
     }
     if (route === 'action' && request.method === 'POST') {

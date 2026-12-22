@@ -2,8 +2,20 @@
 // own helpers into functions serialized for the browser.
 export const appScript = `(function dashboardApp() {
   const $ = id => document.getElementById(id);
-  let studios = [], selected = null, tab = 'overview', opened = null, directory = null, watchedJob = null;
+  let studios = [], selected = null, tab = 'training', opened = null, directory = null, watchedJob = null;
   let epoch = 0, pollTimer = null, busy = false, noteOriginal = '';
+  let trainingCommand = null, trainingBusy = false, trainingItems = [];
+  const themeKey = 'disttrainer-theme';
+  function applyTheme(theme) {
+    if (!['dark', 'gray', 'white'].includes(theme)) theme = 'dark';
+    document.documentElement.dataset.theme = theme;
+    for (const button of document.querySelectorAll('[data-theme]')) button.setAttribute('aria-pressed', String(button.dataset.theme === theme));
+  }
+  try { applyTheme(localStorage.getItem(themeKey)); } catch { applyTheme('dark'); }
+  for (const button of document.querySelectorAll('[data-theme]')) button.addEventListener('click', () => {
+    applyTheme(button.dataset.theme);
+    try { localStorage.setItem(themeKey, button.dataset.theme); } catch {}
+  });
   const dirty = () => opened && $('editor').value !== opened.content;
   const endpoint = (route, name = selected?.name) => \`/api/studios/\${encodeURIComponent(name)}/\${route}\`;
 
@@ -35,7 +47,7 @@ export const appScript = `(function dashboardApp() {
     if (button) button.disabled = true;
     try { await operation(); }
     catch (error) { notice(error.message, true); }
-    finally { if (button) button.disabled = false; }
+    finally { if (button) button.disabled = false; renderAgent(); }
   }
   function element(tag, text, className) {
     const el = document.createElement(tag);
@@ -51,7 +63,7 @@ export const appScript = `(function dashboardApp() {
       button.type = 'button';
       button.setAttribute('aria-current', String(server.name === selected?.name));
       const info = element('span');
-      info.append(element('strong', server.name), element('small', \`\${server.status} · \${server.machine}\`));
+      info.append(element('strong', server.name), element('small', server.agent ? 'Agent ' + server.agent.connection : 'No agent registered'), element('small', \`Compute: \${server.status}\`));
       button.append(element('span', '▤', 'server-icon'), info);
       button.addEventListener('click', () => task(button, () => selectServer(server)));
       return button;
@@ -78,6 +90,7 @@ export const appScript = `(function dashboardApp() {
     $('last-error').textContent = selected.lastError ?? '';
     $('last-error').hidden = !selected.lastError;
     $('command-target').textContent = selected.name;
+    renderAgent();
     renderServers();
   }
   async function loadStudios() {
@@ -85,7 +98,7 @@ export const appScript = `(function dashboardApp() {
     studios = result.studios;
     if (selected) selected = studios.find(server => server.name === selected.name) ?? null;
     if (!selected && studios.length) await selectServer(studios[0]);
-    else renderSelected();
+    else { renderSelected(); renderServers(); }
   }
   function resetEditor() {
     opened = null;
@@ -104,6 +117,18 @@ export const appScript = `(function dashboardApp() {
     selected = server;
     directory = null;
     watchedJob = null;
+    trainingCommand = null;
+    trainingItems = [];
+    $('training-output').textContent = 'Select a training action to view its saved result.';
+    $('training-state').textContent = 'Ready';
+    $('training-result-id').textContent = '';
+    $('training-result-meta').textContent = 'Results remain available after closing this page.';
+    $('training-warning').hidden = true;
+    $('training-config').value = 'conf.json';
+    for (const id of ['config-key', 'config-value', 'training-log-path', 'agent-argv']) $(id).value = '';
+    $('config-create').checked = false;
+    $('training-log-lines').value = '100';
+    $('agent-cwd').value = '.';
     noteOriginal = server.note;
     $('note').value = server.note;
     $('command').value = '';
@@ -116,12 +141,13 @@ export const appScript = `(function dashboardApp() {
     resetEditor();
     renderSelected();
     notice('');
-    try { await liveStatus(); }
-    catch (error) { notice(error.message, true); }
-    await loadJobs();
+    // Training stays usable when Lightning's remote API is unavailable.
+    await loadTraining();
+    if (tab === 'overview' || tab === 'commands') await loadJobs();
     if (tab === 'files') await browse(server.root);
   }
   async function liveStatus() {
+    if (!selected) return;
     const version = epoch;
     const result = await api(endpoint('status'));
     if (version !== epoch) return;
@@ -158,7 +184,10 @@ export const appScript = `(function dashboardApp() {
   for (const button of document.querySelectorAll('[data-tab]')) {
     button.addEventListener('click', () => task(null, async () => {
       switchTab(button.dataset.tab);
+      if (!selected) return;
       if (tab === 'files' && !directory) await browse(selected.root);
+      if (tab === 'training') await loadTraining();
+      if (tab === 'overview' || tab === 'commands') await loadJobs();
     }));
     button.addEventListener('keydown', event => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -170,6 +199,132 @@ export const appScript = `(function dashboardApp() {
       buttons[index].click();
     });
   }
+  function agentSupports(actionName) {
+    const agent = selected?.agent;
+    const action = actionName === 'resume' ? 'start' : actionName;
+    return Boolean(agent?.enabled && (agent.capabilities.includes(action) || (action !== 'exec' && agent.lastSeen === null)));
+  }
+  function renderAgent() {
+    const agent = selected?.agent;
+    $('agent-id').textContent = agent?.id ?? (selected ? 'No agent registered' : 'Select a server');
+    $('agent-status').textContent = agent?.connection ?? 'Not registered';
+    $('agent-status').className = 'status ' + (agent?.connection === 'online' ? 'online' : agent?.enabled === false ? 'disabled' : '');
+    $('agent-empty').hidden = Boolean(agent) || !selected;
+    $('agent-empty').textContent = 'Register an agent for this Studio and start it in your project to enable training controls.';
+    $('agent-details').hidden = !agent;
+    $('training-workspace').hidden = !agent;
+    $('agent-busy').hidden = !agent?.inFlight;
+    if (agent) {
+      $('agent-project').textContent = agent.projectDir ?? 'Waiting for first contact';
+      $('agent-host').textContent = agent.hostname ?? '—';
+      $('agent-seen').textContent = agent.lastSeen === null ? 'Never' : new Date(agent.lastSeen).toLocaleString();
+      $('agent-queue').textContent = agent.pending + ' pending';
+    }
+    for (const button of document.querySelectorAll('[data-training], [data-agent-action]')) {
+      const supported = agentSupports(button.dataset.training ?? button.dataset.agentAction);
+      button.disabled = !supported || trainingBusy;
+      button.title = !agent?.enabled ? 'An enabled agent is required' : !supported ? 'This agent does not advertise this action' : '';
+    }
+    $('agent-exec-panel').hidden = !agent?.capabilities.includes('exec');
+    $('refresh-training').disabled = !selected;
+  }
+  function trainingRow(item) {
+    const row = element('div', undefined, 'activity-row');
+    row.setAttribute('aria-current', String(item.id === trainingCommand));
+    const content = element('div');
+    const button = element('button', item.action + ' · ' + item.agentId, 'command-history-button');
+    button.type = 'button';
+    button.addEventListener('click', () => task(button, async () => {
+      trainingCommand = item.id;
+      await loadTrainingResult();
+      renderTrainingHistory();
+    }));
+    content.append(button, element('small', new Date(item.createdAt).toLocaleString() + ' · ' + item.id));
+    row.append(content, element('span', item.state === 'awaiting result' ? 'Awaiting result' : item.state, 'job-state ' + (['failed', 'indeterminate'].includes(item.state) ? 'error' : item.state === 'succeeded' ? 'complete' : '')));
+    return row;
+  }
+  function renderTrainingHistory() {
+    $('training-history').replaceChildren(...trainingItems.map(trainingRow));
+    if (!trainingItems.length) $('training-history').append(element('p', 'No agent requests yet.', 'muted'));
+  }
+  async function loadTrainingResult() {
+    if (!selected || !trainingCommand) return;
+    const version = epoch, id = trainingCommand;
+    const item = await api(endpoint('training/' + encodeURIComponent(id)));
+    if (version !== epoch || id !== trainingCommand) return;
+    const result = item.result;
+    $('training-state').textContent = item.state;
+    $('training-result-id').textContent = item.agentId + ' · ' + item.action + ' · ' + item.id;
+    $('training-warning').hidden = result?.status !== 'indeterminate';
+    $('training-warning').textContent = 'This command may already have changed training. It will not be retried automatically. Check training status before submitting another change.';
+    $('training-output').textContent = result ? result.output || '(No output)' : item.deliveredAt !== null
+      ? 'Awaiting a saved result. The agent may be executing or disconnected. This request will not be bypassed or automatically reissued.'
+      : 'Queued for the agent. Expires before execution at ' + new Date(item.expiresAt).toLocaleString() + '.';
+    $('training-result-meta').textContent = result ? [result.exit_code === null ? 'Exit unknown' : 'Exit ' + result.exit_code,
+      ...(result.truncated ? ['Output truncated by agent'] : []), ...(result.timed_out ? ['Timed out'] : [])].join(' · ')
+      : 'Queued does not mean executed';
+  }
+  async function loadTraining() {
+    if (!selected) return;
+    const version = epoch;
+    const result = await api(endpoint('training'));
+    if (version !== epoch) return;
+    selected.agent = result.agent;
+    trainingItems = result.commands;
+    if (!trainingCommand && trainingItems.length) trainingCommand = trainingItems[0].id;
+    renderAgent();
+    renderServers();
+    renderTrainingHistory();
+    await loadTrainingResult();
+  }
+  async function sendTraining(actionName, args = {}) {
+    if (!agentSupports(actionName) || trainingBusy) return;
+    const version = epoch, name = selected.name, agentId = selected.agent.id;
+    trainingBusy = true;
+    renderAgent();
+    try {
+      const item = await api(endpoint('training', name), { method: 'POST', body: { agentId, action: actionName, args, requestId: crypto.randomUUID() } });
+      if (version !== epoch) return;
+      trainingCommand = item.id;
+      notice('Queued ' + actionName + ' for ' + agentId + '. Waiting for the agent; expires in 5 minutes before execution.');
+      await loadTraining();
+      schedulePoll(1500);
+    } finally { trainingBusy = false; renderAgent(); }
+  }
+  function configPath() { return $('training-config').value.trim() || 'conf.json'; }
+  function parseArguments(text) {
+    return JSON.parse(text, (key, value) => {
+      if (typeof value === 'number' && !Number.isFinite(value)) throw new Error('JSON numbers must be finite.');
+      return value;
+    });
+  }
+  for (const button of document.querySelectorAll('[data-training]')) button.addEventListener('click', () => task(null, async () => {
+    const actionName = button.dataset.training;
+    if (actionName === 'stop' && !confirm('Stop training on ' + selected.agent.id + '? Studio compute will keep running.')) return;
+    const args = ['start', 'resume'].includes(actionName) ? { config: configPath() } : actionName === 'config' ? { path: configPath() } : {};
+    await sendTraining(actionName, args);
+  }));
+  $('config-form').addEventListener('submit', event => {
+    event.preventDefault();
+    task(null, async () => {
+      let value;
+      try { value = parseArguments($('config-value').value); } catch { throw new Error('Enter a valid JSON value, for example 0.001, true, or "text".'); }
+      await sendTraining('set', { key: $('config-key').value, value, config: configPath(), create: $('config-create').checked });
+    });
+  });
+  $('training-logs-form').addEventListener('submit', event => {
+    event.preventDefault();
+    task(null, () => sendTraining('logs', { path: $('training-log-path').value, lines: Number($('training-log-lines').value) }));
+  });
+  $('agent-exec-form').addEventListener('submit', event => {
+    event.preventDefault();
+    task(null, async () => {
+      let argv;
+      try { argv = JSON.parse($('agent-argv').value); } catch { throw new Error('Enter arguments as a JSON array of strings.'); }
+      await sendTraining('exec', { argv, cwd: $('agent-cwd').value });
+    });
+  });
+  $('refresh-training').addEventListener('click', () => task($('refresh-training'), loadTraining));
   async function browse(path) {
     const version = epoch;
     const result = await api(\`\${endpoint('files')}?path=\${encodeURIComponent(path)}\`);
@@ -283,7 +438,7 @@ export const appScript = `(function dashboardApp() {
     pollTimer = setTimeout(async () => {
       if ($('workspace').hidden) return;
       if (!document.hidden) {
-        try { await loadStudios(); await loadJobs(); if (watchedJob) await loadOutput(); }
+        try { await loadStudios(); if (tab === 'training') await loadTraining(); if (['overview', 'commands'].includes(tab)) await loadJobs(); if (watchedJob) await loadOutput(); }
         catch (error) { notice(error.message, true); }
       }
       if (!$('workspace').hidden) schedulePoll(watchedJob ? 2500 : 6000);
@@ -315,7 +470,7 @@ export const appScript = `(function dashboardApp() {
     selected = null; opened = null; noteOriginal = ''; $('note').value = '';
     showLogin();
   }));
-  $('refresh').addEventListener('click', () => task($('refresh'), liveStatus));
+  $('refresh').addEventListener('click', () => task($('refresh'), async () => { await loadStudios(); await loadTraining(); await liveStatus(); }));
   $('refresh-jobs').addEventListener('click', () => task($('refresh-jobs'), loadJobs));
   for (const button of document.querySelectorAll('[data-action]')) button.addEventListener('click', () => task(button, () => action(button.dataset.action)));
   $('keepalive').addEventListener('click', () => task($('keepalive'), () => action(selected.keepalive ? 'pause' : 'keepalive')));

@@ -8,6 +8,8 @@ import { environment, baseSettings } from './helpers.js';
 import { Database, sql } from '../src/database.js';
 import { Store } from '../src/store.js';
 import { STUDIO_ROOT } from '../src/files.js';
+import { AgentStore } from '../src/agent-store.js';
+import { trainingTick } from '../src/training.js';
 
 const origin = 'https://example.workers.dev';
 const secret = 'c'.repeat(64);
@@ -52,7 +54,8 @@ test('dashboard assets render without credentials and use external CSP-safe scri
   }
   const script = await (await worker.fetch(new Request(`${origin}/dashboard/app.js`), env)).text();
   new Script(script);
-  assert.doesNotMatch(script, /innerHTML|localStorage|sessionStorage/);
+  assert.doesNotMatch(script, /innerHTML|sessionStorage/);
+  assert.match(script, /localStorage.setItem\(themeKey, button.dataset.theme\)/);
   assert.equal((await worker.fetch(new Request(`${origin}/api/session`), env)).status, 503);
 });
 
@@ -149,4 +152,88 @@ test('file API validates paths, content revisions, request sizes, and provider e
   assert.doesNotMatch(await response.text(), /PRIVATE_TOKEN/);
   const db = new Database(s.env.DB);
   assert.equal((await db.get(sql`SELECT expires_at FROM locks WHERE name = 'runner'`)).expires_at, 0);
+});
+
+async function agentFixture() {
+  const s = await fixture();
+  const now = Date.now();
+  for (const [id, studio] of [['agent-main', 'main'], ['agent-other', 'other']]) {
+    s.env.DB.sqlite.prepare('INSERT INTO training_agents (id, studio, token_sha256, registered_at) VALUES (?, ?, ?, ?)')
+      .run(id, studio, `private-hash-${id}`, now);
+  }
+  return { ...s, now, agents: new AgentStore(new Database(s.env.DB)),
+    queue: (studio, action, args = {}, requestId = crypto.randomUUID()) => s.send(`/api/studios/${studio}/training`, 'POST', {
+      agentId: `agent-${studio}`, action, args, requestId,
+    }) };
+}
+
+test('dashboard exposes safe agent metadata and keeps website requests isolated from Telegram targets and Lightning', async () => {
+  const s = await agentFixture();
+  const list = await (await s.send('/api/studios')).json();
+  assert.equal(list.studios[0].agent.id, 'agent-main');
+  assert.equal(list.studios[0].agent.connection, 'never connected');
+  assert.doesNotMatch(JSON.stringify(list), /token_sha256|private-hash/);
+  assert.equal((await dashboard(new Request(origin + '/api/studios/main/training'), s.env, {}, s.dependencies)).status, 401);
+  assert.equal((await s.send('/api/studios/main/training', 'POST', { action: 'start' }, { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await s.send('/api/studios/main/training', 'POST', { agentId: 'agent-other', action: 'start' })).status, 409);
+  const response = await s.queue('other', 'resume', { config: 'project conf.json' });
+  assert.equal(response.status, 202);
+  const item = await response.json();
+  assert.equal(item.agentId, 'agent-other');
+  assert.deepEqual(item.args, { config: 'project conf.json', resume: true });
+  assert.equal((await s.send(`/api/studios/main/training/${item.id}`)).status, 404);
+  assert.equal((await (await s.send('/api/studios/other/training')).json()).commands[0].id, item.id);
+  assert.equal(s.env.DB.sqlite.prepare('SELECT count(*) n FROM training_targets').get().n, 0);
+  assert.equal(s.env.DB.sqlite.prepare('SELECT count(*) n FROM jobs').get().n, 0);
+  assert.deepEqual(s.calls, []);
+  assert.equal(s.env.DB.sqlite.prepare('SELECT notified FROM training_commands').get().notified, 1);
+});
+
+test('website requests preserve typed values, validate capabilities and reuse immutable request IDs', async () => {
+  const s = await agentFixture();
+  const requestId = crypto.randomUUID();
+  const args = { key: 'schedule', value: { enabled: true, stages: [0.001, null, 'warmup'] }, create: true, config: 'conf.json' };
+  const first = await (await s.queue('main', 'set', args, requestId)).json();
+  const replay = await (await s.queue('main', 'set', args, requestId)).json();
+  assert.deepEqual(first, replay);
+  assert.deepEqual(first.args, args);
+  assert.equal((await s.queue('other', 'set', args, requestId)).status, 409);
+  assert.equal((await s.queue('main', 'set', { ...args, value: false }, requestId)).status, 409);
+  assert.equal((await s.queue('main', 'logs', { path: 'logs/train.log', lines: 1001 })).status, 400);
+  assert.equal((await s.queue('main', 'start', { resume: 'true' })).status, 400);
+  assert.equal((await s.queue('main', 'exec', { argv: ['python3', '-V'] })).status, 400);
+  await s.agents.heartbeat('agent-main', { hostname: 'fake-host', project_dir: '/fake/project', capabilities: ['status', 'exec'] }, s.now);
+  assert.equal((await s.queue('main', 'start')).status, 400);
+  assert.equal((await s.queue('main', 'exec', { argv: ['python3', '-V'], cwd: '.' })).status, 202);
+  s.env.DB.sqlite.exec("UPDATE training_agents SET enabled = 0 WHERE id = 'agent-main'");
+  assert.equal((await s.queue('main', 'status')).status, 409);
+  s.env.DB.sqlite.exec("DELETE FROM training_agents WHERE id = 'agent-other'");
+  assert.deepEqual(await (await s.send('/api/studios/other/training')).json(), { agent: null, commands: [] });
+});
+
+test('website queue handles concurrent inserts, agent delivery, indeterminate results, and expiry without repeating work', async () => {
+  const s = await agentFixture();
+  const responses = await Promise.all([s.queue('main', 'status'), s.queue('other', 'status')]);
+  const items = await Promise.all(responses.map(response => response.json()));
+  assert.equal(s.env.DB.sqlite.prepare('SELECT count(DISTINCT update_id) n FROM training_commands').get().n, 2);
+  assert.ok(s.env.DB.sqlite.prepare('SELECT max(update_id) n FROM training_commands').get().n < 0);
+  const command = await s.agents.poll('agent-main', ['status'], s.now);
+  assert.equal(command.id, items[0].id);
+  assert.deepEqual(await s.agents.poll('agent-main', ['status'], s.now + 400000), command);
+  let status = await (await s.send(`/api/studios/main/training/${command.id}`)).json();
+  assert.equal(status.state, 'awaiting result');
+  const result = { status: 'indeterminate', exit_code: null, output: 'Possibly changed training', truncated: true, timed_out: true };
+  await s.agents.saveResult(command.id, 'agent-main', result, s.now + 400001);
+  status = await (await s.send(`/api/studios/main/training/${command.id}`)).json();
+  assert.deepEqual(status.result, result);
+  await s.agents.expire(s.now + 400002);
+  assert.equal((await s.agents.command(items[1].id)).first_delivery, null);
+  const expired = await (await s.send(`/api/studios/other/training/${items[1].id}`)).json();
+  assert.equal(expired.state, 'failed');
+  assert.match(expired.result.output, /Expired before delivery/);
+  assert.equal(await s.agents.poll('agent-other', ['status'], s.now + 400003), null);
+  const messages = [];
+  await trainingTick(s.env, loadSettings(s.env), s.now + 400004, { sendMessage: async value => messages.push(value) });
+  assert.deepEqual(messages, []);
+  assert.deepEqual(s.calls, []);
 });
