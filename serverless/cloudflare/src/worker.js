@@ -6,38 +6,14 @@ import { LightningClient } from './lightning.js';
 import { SessionAuth, importSession } from './session.js';
 import { processJob, reconcile } from './engine.js';
 import { notificationMessages } from './messages.js';
+import { equalSecret, readJSON } from './http.js';
+import { dashboard } from './dashboard.js';
+import { agentEndpoint } from './agents.js';
+import { trainingCommand, trainingTick, TrainingInputError } from './training.js';
 
 export function loadSettings(env) {
   if (!env.BOT_CONFIG) throw new Error('Missing bot configuration');
   return loadConfig(JSON.parse(env.BOT_CONFIG));
-}
-
-function equalSecret(actual, expected) {
-  if (typeof actual !== 'string' || typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected) || actual.length !== expected.length) return false;
-  let different = 0;
-  for (let i = 0; i < expected.length; i++) different |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
-  return different === 0;
-}
-
-async function readJSON(request, maxBytes) {
-  const reader = request.body?.getReader();
-  if (!reader) throw new Error('Invalid request');
-  let bytes = 0;
-  let text = '';
-  const decoder = new TextDecoder();
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > maxBytes) throw new RangeError('Request too large');
-      text += decoder.decode(value, { stream: true });
-    }
-    text += decoder.decode();
-    return JSON.parse(text);
-  } finally {
-    await reader.cancel();
-  }
 }
 
 function reply(text, chatId, parseMode) {
@@ -59,6 +35,13 @@ export async function webhook(request, env, now = Date.now(), ctx, dependencies 
     return new Response('OK');
   }
   let command;
+  try {
+    const training = await trainingCommand(message.text, message, update.update_id, config, new Database(env.DB), now);
+    if (training !== null) return reply(training, config.chatId);
+  } catch (error) {
+    if (error instanceof TrainingInputError) return reply(error.message, config.chatId);
+    throw error;
+  }
   try { command = parseCommand(message.text, config.studios); }
   catch (error) { return reply(error.message, config.chatId); }
   if (command.reply) return reply(command.reply, config.chatId, command.parseMode);
@@ -133,6 +116,9 @@ export async function tick(env, now = Date.now(), dependencies = {}) {
       } catch { await store.retryNotification(item, now); }
     }
     await store.cleanup(now);
+    // Reserve subrequests for existing Lightning work and session refreshes.
+    // The independent result handler can send four chunks without that work.
+    await trainingTick(env, config, now, telegramAPI(env, boundedFetch), 1);
     return { busy: false, processed: job ? 1 : 0 };
   } finally {
     await store.release(owner);
@@ -143,6 +129,23 @@ export default {
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
     if (path === '/health' && request.method === 'GET') return Response.json({ ok: true });
+    // Agent bearer authentication is independent of dashboard cookies/Access.
+    // This route must precede the dashboard's general /api/ handler.
+    if (path === '/api/agents' || path.startsWith('/api/agents/')) {
+      try {
+        const config = loadSettings(env);
+        return await agentEndpoint(request, env, config, Date.now(), () => {
+          ctx?.waitUntil(trainingTick(env, config, Date.now(), telegramAPI(env)).catch(() => {
+            console.error('Training result saved; Telegram notification will retry on cron');
+          }));
+        });
+      } catch {
+        return Response.json({ error: 'Service unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+      }
+    }
+    if (path === '/' || path === '/dashboard' || path.startsWith('/dashboard/') || path.startsWith('/api/')) {
+      return dashboard(request, env, ctx, { loadSettings, tick });
+    }
     if (!['/telegram', '/admin/lightning/import'].includes(path)) return new Response('Not found', { status: 404 });
     if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
     try {

@@ -64,7 +64,7 @@ export class Store {
     // Result and completion commit in ONE statement: no unsupported transaction
     // API and no crash window between marking work done and saving its reply.
     return this.db.run(sql`UPDATE jobs SET done_at = ${now}, error = ${error}, message = ${message},
-      notification_at = ${now}, notified = 0 WHERE id = ${job.id}`);
+      notification_at = ${now}, notified = ${job.id.startsWith('web-') ? 1 : 0} WHERE id = ${job.id}`);
   }
   async defer(job, now, error = false) {
     return this.db.run(sql`UPDATE jobs SET available_at = ${now + (error ? Math.min(2 ** job.attempts, 15) : 1) * 60000},

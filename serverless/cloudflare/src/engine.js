@@ -149,7 +149,9 @@ export async function processJob(job, config, store, now, clientFactory) {
     }
     if (job.action === "exec") {
       submission = "shell command";
-      const { logPath } = await client.execute(options.command, job.id);
+      const execution = await client.execute(options.command, job.id);
+      const { logPath } = execution;
+      await store.saveJobOptions(job, { ...options, execution });
       submission = null;
       state.last_error = null;
       await store.save(state);

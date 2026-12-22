@@ -29,6 +29,23 @@ Choose Cloudflare while Telegram Serverless is unavailable. Both versions contro
 
 The [Cloudflare guide](serverless/cloudflare/README.md) includes complete commands, secrets, testing, free-plan limits, and troubleshooting.
 
+### Studio agent training control
+
+For central training control without Lightning's command API, see the
+[studio-agent integration](serverless/cloudflare/STUDIO_AGENTS.md). One central
+Telegram bot queues `/training_*` commands in Cloudflare D1; each Studio runs an
+independent agent that polls authenticated HTTPS endpoints. Use `/agents` and
+`/agent ID` to select the training target. Existing Studio start/stop controls
+remain available. Apply the new D1 migration and register each agent before use.
+
+### Web dashboard
+
+The Cloudflare deployment also serves a dashboard at `/dashboard` (or the Worker’s root URL). Select a server to start, stop, restart, launch training, manage recovery/startup settings, or save a note. **Files & config** browses that server’s workspace and edits `.config`, JSON, YAML, and other UTF-8 text files. **Commands** runs shell scripts on that server and displays stdout/stderr and exit codes.
+
+To enable it on an existing deployment, run `npm run configure`, `npm run secrets`, and `npm run deploy` inside `serverless/cloudflare`. Sign in using the separate `DASHBOARD_SECRET` generated in private `secrets.local.json`. No new database migration, frontend build, or additional hosting service is needed. Telegram controls remain available.
+
+Files and logs require running, ready compute and Python 3 on the Studio. The editor supports files up to 256 KiB, checks for conflicting edits, and saves a backup before replacing a changed file. The optional per-Studio `fileRoot` sets the browsable directory; the default is `/teamspace/studios/this_studio`. See the [dashboard guide](serverless/cloudflare/README.md#web-dashboard) for access, limits, and deployment details.
+
 For later Cloudflare logins, run `npm run lightning:relogin -- SESSION_ID` in `serverless/cloudflare` (for example, `acc2`). It finds the Worker URL from your bot's registered webhook, lets you sign in manually, and imports the login automatically. If you have already signed in with `npm run lightning:login`, use `npm run lightning:import -- SESSION_ID` to import without typing a URL.
 
 ### Cloudflare response time

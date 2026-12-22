@@ -16,6 +16,7 @@
     "db:local": "wrangler d1 migrations apply disttrainer-cloudflare --local",
     "db:migrate": "wrangler d1 migrations apply disttrainer-cloudflare --remote",
     "webhook": "node scripts/webhook.mjs",
+    "agent:register": "node scripts/register-agent.mjs",
     "lightning:login": "node scripts/lightning-login.mjs",
     "lightning:import": "node scripts/lightning-import.mjs",
     "lightning:relogin": "node scripts/lightning-relogin.mjs"

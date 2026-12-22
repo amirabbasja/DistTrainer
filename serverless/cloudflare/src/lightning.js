@@ -28,7 +28,12 @@ if ! flock -n 9; then exit 0; fi
 if [ -f ${shellQuote(directory + '/receipts/exec-' + receipt)} ]; then exit 0; fi
 cd ${shellQuote(workingDirectory)}
 touch ${shellQuote(directory + '/receipts/exec-' + receipt)}
-exec bash -lc ${shellQuote(command)} >>${shellQuote(directory + '/commands/' + receipt + '.log')} 2>&1`;
+set +e
+bash -lc ${shellQuote(command)} >>${shellQuote(directory + '/commands/' + receipt + '.log')} 2>&1
+code=$?
+printf '%s\\n' "$code" >${shellQuote(directory + '/commands/' + receipt + '.exit.tmp')}
+mv ${shellQuote(directory + '/commands/' + receipt + '.exit.tmp')} ${shellQuote(directory + '/commands/' + receipt + '.exit')}
+exit "$code"`;
   return `bash -lc ${shellQuote(script)}`;
 }
 
@@ -128,6 +133,16 @@ export class LightningClient {
     });
     if (!result.sessionName) throw new Error("Lightning did not return a detached command session");
     return result.sessionName;
+  }
+
+  // Short, bounded file RPCs use the SDK's synchronous execute response.
+  // User commands continue through the detached, durable job path above.
+  async run(command) {
+    const result = await this.request('/execute', 'POST', { command, detached: false });
+    if (result.exitCode !== 0 || typeof result.output !== 'string') {
+      throw new Error('Lightning file command failed');
+    }
+    return result.output;
   }
 }
 

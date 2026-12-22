@@ -4,6 +4,47 @@ This implementation receives Telegram webhooks in a Cloudflare Worker, saves que
 
 The independent [Telegram Serverless implementation](../telegram/README.md) remains available. Use a separate Telegram bot and separate Lightning login if you want both deployments active simultaneously.
 
+## Training through studio agents
+
+Use the [studio-agent integration guide](STUDIO_AGENTS.md) to control training when
+Lightning's command API is unavailable. The same Worker exposes bearer-authenticated
+HTTPS polling/result endpoints and persists agent registrations, per-user target
+selection, immutable command queues, and results in D1. Keep one central bot and
+run one outbound-polling agent per Studio. New `/agents`, `/agent ID`, and
+`/training_*` commands use this route; existing Studio power controls remain available.
+This feature requires applying the additive `0002_training_agents.sql` migration
+before deployment. The guide includes registration, exact agent startup, multi-Studio
+configuration, outage behavior, and isolated tests.
+
+## Web dashboard
+
+The same Worker serves a responsive dashboard at `/` and `/dashboard`, alongside the existing Telegram webhook. It uses the configured Studios, D1 command queue, scheduler, and dedicated Lightning logins. No additional frontend build, hosting service, database migration, or always-on local process is needed.
+
+For an existing deployment:
+
+```bash
+cd serverless/cloudflare
+npm run configure
+npm run secrets
+npm run deploy
+```
+
+`configure` generates a separate random `DASHBOARD_SECRET` in Git-ignored `secrets.local.json`, preserving existing secrets. Open `https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/dashboard` and enter that value as the dashboard access key. Do not use the Telegram token or Lightning import secret. For local development, run `npm run db:local` and `npm run dev` after configuring; use the local URL Wrangler prints.
+
+The key grants control of every configured Studio. Login exchanges it for a signed, HttpOnly, SameSite=Strict cookie valid for 12 hours (Secure over HTTPS); the key is not stored in browser storage. Signing out clears the browser cookie. To invalidate all existing sessions, replace `DASHBOARD_SECRET` with a fresh 64-character lowercase hex value and rerun `configure` and `secrets`. When that binding is absent, dashboard APIs stay disabled. Cloudflare’s existing protections apply; the application does not implement per-user accounts or a login rate limiter.
+
+Select a server in the sidebar, then use:
+
+- **Overview:** start, stop, restart, launch the configured training command, enable/disable keepalive or startup execution, and save/delete a server note. Selecting a server or clicking Refresh status contacts Lightning; the server list otherwise shows the last observed status. Activity shows the most recent 20 jobs for that server. Controls use the durable queue, with immediate processing and cron follow-up. Dashboard jobs appear in the web activity instead of sending Telegram replies.
+- **Files & config:** browse folders, including hidden files, and open `.config`, JSON, YAML, Python, or other UTF-8 text files up to 256 KiB. Edit and save, use Ctrl/Cmd+S, reload, or download the editor contents. Saves compare the opened SHA-256 revision with the current server file, reject conflicting edits with HTTP 409, preserve file mode, and atomically replace the file. Changed files are backed up under `<fileRoot>/.disttrainer/backups/`; backups have private permissions and are retained until you remove them. This is a text editor, without binary file transfer, uploads, rename, or deletion controls.
+- **Commands:** submit a shell command or multiline script for only the selected server. Commands run in `/teamspace/studios/this_studio`, survive closing the browser, and start stopped compute through the existing queue. The output panel polls the combined stdout/stderr log and shows the exit code when the shell finishes. Recent commands can be reopened. The panel displays the latest 64 KiB; the full log remains on the Studio. Abruptly stopped compute may leave no final exit-code marker.
+
+File browsing, editing, and log reads require running compute with a restored filesystem and `python3` on the Studio. They never start stopped compute implicitly: use **Start server**, wait for readiness, and retry. File operations share the scheduler’s lease so rotating Lightning logins cannot refresh concurrently; a busy worker returns a retryable HTTP 409. Long-running commands use detached execution instead of holding a web request open.
+
+Each Studio may specify an optional absolute `fileRoot` in `config.local.json`; it defaults to `/teamspace/studios/this_studio`. File operations resolve paths on the server and reject traversal or symlinks outside that root. Listings show at most 500 entries. This boundary applies to the file browser; an authenticated user’s arbitrary shell commands retain the Studio user’s normal filesystem access.
+
+`npm test` exercises authenticated APIs with mocked Lightning responses and executes the real file/backup/conflict/log scripts against temporary local files. `npm run test:runtime` checks the compiled dashboard, signed cookies, and D1 queue with outbound requests blocked. These checks do not verify live Lightning permissions or latency.
+
 ## 1. Install and configure
 
 You need Node.js 22.13+, Python with venv/pip, a Cloudflare account, a Telegram bot token from BotFather, and access to your Lightning account. This configuration targets the Cloudflare Free plan; no custom domain, external scheduler, or Python server is required.

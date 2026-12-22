@@ -27,6 +27,9 @@ export function loadConfig(input) {
     if (studio.commandToRun !== undefined && typeof studio.commandToRun !== "string") {
       throw new Error(`${name}: commandToRun must be a string when provided`);
     }
+    if (studio.fileRoot !== undefined && (typeof studio.fileRoot !== 'string' || !studio.fileRoot.startsWith('/') || /[\x00-\x1f]/.test(studio.fileRoot) || studio.fileRoot.length > 1024)) {
+      throw new Error(`${name}: fileRoot must be an absolute directory path`);
+    }
     const identity = `${studio.teamspaceId}/${studio.studioId}`;
     if (identities.has(identity)) throw new Error("The same Studio has multiple aliases");
     identities.add(identity);

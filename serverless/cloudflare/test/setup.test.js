@@ -36,6 +36,18 @@ test('invalid local files produce actionable errors without including secret val
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('setup uploads a separate dashboard key and validates it without echoing values', async () => {
+  const directory = await mkdtemp(`${tmpdir()}/disttrainer-dashboard-setup-`);
+  try {
+    const root = pathToFileURL(`${directory}/`);
+    await writeFile(`${directory}/config.local.json`, JSON.stringify(baseSettings));
+    await writeFile(`${directory}/secrets.local.json`, JSON.stringify({ ...fakeSecrets, DASHBOARD_SECRET: 'c'.repeat(64) }));
+    assert.equal((await readSetup(root)).values.DASHBOARD_SECRET, 'c'.repeat(64));
+    await writeFile(`${directory}/secrets.local.json`, JSON.stringify({ ...fakeSecrets, DASHBOARD_SECRET: 'PRIVATE_BAD_KEY' }));
+    await assert.rejects(readSetup(root), error => /DASHBOARD_SECRET/.test(error.message) && !/PRIVATE_BAD_KEY/.test(error.message));
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('secret helper uses stdin, preserves useful error categories, and never echoes provider output', async () => {
   const values = { ...fakeSecrets, BOT_CONFIG: JSON.stringify(baseSettings) };
   let calls = 0;

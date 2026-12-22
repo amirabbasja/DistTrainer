@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import worker, { webhook, tick, importLogin } from '../src/worker.js';
 import { Database } from '../src/database.js';
 import { Store } from '../src/store.js';
+import { AgentStore } from '../src/agent-store.js';
 import { importSession } from '../src/session.js';
 import { fromSDKLogin } from '../src/session-data.js';
 import { transferLogin } from '../scripts/lightning-import.mjs';
@@ -297,6 +298,13 @@ test('one tick remains below 50 subrequests with job, recovery, notification and
   await importSession(db, fromSDKLogin(login), current);
   await store.enqueue({ targets: ['main'], action: 'train', options: {} }, 1, current);
   await store.save({ name: 'main', mode: 'train', options: '{}', next_check: current, last_status: 'Running', failures: 0, last_error: null });
+  const agents = new AgentStore(db);
+  await agents.enqueue({ id: 'fake-budget-agent' }, 'logs', { path: 'fake.log' },
+    { chat: { id: -100123 }, from: { id: 42 } }, 999, current);
+  await env.DB.prepare('UPDATE training_commands SET first_delivery = ? WHERE id = ?').bind(current, 'tg-999').run();
+  await agents.saveResult('tg-999', 'fake-budget-agent', {
+    status: 'succeeded', exit_code: 0, output: 'x'.repeat(20000), truncated: false,
+  }, current);
   env.DB.calls = 0;
   let http = 0, rotations = 0;
   const rejected = new Set();
@@ -312,6 +320,7 @@ test('one tick remains below 50 subrequests with job, recovery, notification and
     return Response.json({ sessionName: 'detached' });
   } });
   assert.equal(rotations, 2);
+  assert.equal((await agents.command('tg-999')).notification_part, 1);
   assert.ok(env.DB.calls + http < 50, `${env.DB.calls} D1 + ${http} HTTP subrequests`);
 });
 

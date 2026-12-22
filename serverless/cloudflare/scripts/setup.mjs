@@ -19,7 +19,7 @@ async function readJSON(name, directory) {
 function configurationError(error) {
   // Only return controlled field names, never an alias, value, or JSON excerpt.
   const message = String(error.message);
-  const field = ['chatId', 'allowedUserIds', 'commandToRun', 'teamspaceId', 'studioId', 'sessionId', 'machine', 'interruptible', 'authMode', 'userID', 'apiKey']
+  const field = ['chatId', 'allowedUserIds', 'commandToRun', 'teamspaceId', 'studioId', 'sessionId', 'fileRoot', 'machine', 'interruptible', 'authMode', 'userID', 'apiKey']
     .find(name => message.includes(name));
   if (field) return new SetupError(`Invalid config.local.json: check ${field}.`);
   if (message.includes('resource ID')) return new SetupError('Invalid config.local.json: check teamspaceId and studioId.');
@@ -36,9 +36,16 @@ export async function ensureSecrets() {
       TELEGRAM_BOT_TOKEN: '',
       TELEGRAM_WEBHOOK_SECRET: randomBytes(32).toString('hex'),
       LIGHTNING_IMPORT_SECRET: randomBytes(32).toString('hex'),
+      DASHBOARD_SECRET: randomBytes(32).toString('hex'),
     }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
-    console.log('Created secrets.local.json with random webhook/import secrets. Add your Telegram bot token, then run configure again.');
+    console.log('Created secrets.local.json with random webhook, import, and dashboard secrets. Add your Telegram bot token, then run configure again.');
     return true;
+  }
+  const secrets = await readJSON('secrets.local.json', root);
+  if (secrets.DASHBOARD_SECRET === undefined) {
+    secrets.DASHBOARD_SECRET = randomBytes(32).toString('hex');
+    await writeFile(path, JSON.stringify(secrets, null, 2) + '\n', { mode: 0o600 });
+    console.log('Added a separate dashboard access key to private secrets.local.json.');
   }
   await chmod(path, 0o600);
   return false;
@@ -66,6 +73,12 @@ export async function readSetup(directory = root) {
     TELEGRAM_WEBHOOK_SECRET: secrets.TELEGRAM_WEBHOOK_SECRET,
     LIGHTNING_IMPORT_SECRET: secrets.LIGHTNING_IMPORT_SECRET,
   };
+  if (secrets.DASHBOARD_SECRET !== undefined) {
+    if (typeof secrets.DASHBOARD_SECRET !== 'string' || !/^[a-f0-9]{64}$/.test(secrets.DASHBOARD_SECRET)) {
+      throw new SetupError('Invalid DASHBOARD_SECRET in secrets.local.json: use 64 lowercase hexadecimal characters.');
+    }
+    values.DASHBOARD_SECRET = secrets.DASHBOARD_SECRET;
+  }
   if (Object.values(values).some(value => Buffer.byteLength(value, 'utf8') > 5120)) throw new SetupError('A Worker secret exceeds 5 KB. Shorten BOT_CONFIG or reduce the number of Studios.');
   return { settings, secrets, values };
 }

@@ -8,6 +8,7 @@
       "teamspaceId": "YOUR_TEAMSPACE_ID",
       "studioId": "YOUR_STUDIO_ID",
       "machine": "cpu-4",
+      "fileRoot": "/teamspace/studios/this_studio",
       "commandToRun": "python /teamspace/studios/this_studio/run.py"
     }
   }

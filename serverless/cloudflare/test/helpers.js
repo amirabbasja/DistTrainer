@@ -1,12 +1,17 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { Database } from '../src/database.js';
 import { webhook, tick } from '../src/worker.js';
 
 export class D1 {
-  constructor() {
-    this.sqlite = new DatabaseSync(':memory:');
-    this.sqlite.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
+  constructor(path = ':memory:') {
+    this.sqlite = new DatabaseSync(path);
+    // File-backed tests may reopen the same database to simulate a restart.
+    if (!this.sqlite.prepare("SELECT name FROM sqlite_master WHERE name = 'studios'").get()) {
+      for (const name of readdirSync(new URL('../migrations/', import.meta.url)).filter(name => name.endsWith('.sql')).sort()) {
+        this.sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
+      }
+    }
     this.calls = 0;
   }
   prepare(text) {

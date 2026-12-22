@@ -31,6 +31,7 @@ Notes appear in italics in status replies. Up to 1000 characters; multiple lines
 <code>/startup_cmd_on_all</code> / <code>/startup_cmd_off_all</code> — Apply to all
 
 <b>Training</b>
+<code>/training_help</code> — Control training through polling studio agents
 <code>/help training</code> — Training commands and options
 
 <b>Shell commands</b>
@@ -45,6 +46,8 @@ Starting a Studio does not require a training command.
 Queued actions begin processing immediately. Startup follow-ups and retries run every minute. A busy queue can take longer.`;
 
 export const TRAINING_HELP = `<b>DistTrainer · Training</b>
+For polling studio agents, use <code>/training_help</code>.
+The commands below use Lightning's command API.
 Requires <code>commandToRun</code> in your Studio configuration.
 
 <b>Run a command</b>
