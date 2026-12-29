@@ -1,5 +1,11 @@
+export const WEBSITE_URL = 'https://disttrainer-cloudflare.yaratermial.workers.dev/dashboard';
+
 export const HELP = `<b>DistTrainer</b>
 Manage your Lightning Studios.
+
+<b>Website</b>
+<code>/website</code> — Get the website link
+<a href="${WEBSITE_URL}">Open DistTrainer website</a>
 
 <b>Status</b>
 <code>/list</code> — Show Studio names
@@ -38,7 +44,7 @@ Notes appear in italics in status replies. Up to 1000 characters; multiple lines
 <code>/exec STUDIO COMMAND</code> — Run a shell command once
 <code>/exec studio_1 ls -lah</code>
 <code>/exec studio_1 cd my_project &amp;&amp; bash setup.sh</code>
-Starts the Studio if needed. The bot replies with a log path; command output is saved there, not sent to chat.
+Requires an installed Studio agent with exec enabled. Starts compute if needed; on_start.sh must start the agent. The bot replies with a log path; command output is saved there, not sent to chat.
 
 Replace STUDIO with a name from /list.
 Starting a Studio does not require a training command.
@@ -47,7 +53,7 @@ Queued actions begin processing immediately. Startup follow-ups and retries run 
 
 export const TRAINING_HELP = `<b>DistTrainer · Training</b>
 For polling studio agents, use <code>/training_help</code>.
-The commands below use Lightning's command API.
+The commands below run through the Studio agent. Install and register an agent with exec enabled first.
 Requires <code>commandToRun</code> in your Studio configuration.
 
 <b>Run a command</b>
@@ -98,6 +104,9 @@ export function parseCommand(text, studios) {
   }
   if (action === 'help' && parts.length === 1 && parts[0].toLowerCase() === 'training') {
     return { reply: TRAINING_HELP, parseMode: 'HTML' };
+  }
+  if ((action === 'website' && !parts.length) || (action === 'help' && parts.length === 1 && parts[0].toLowerCase() === 'website')) {
+    return { reply: `DistTrainer website:\n${WEBSITE_URL}` };
   }
   if (["help", "start"].includes(action) && !parts.length) return { reply: HELP, parseMode: 'HTML' };
   if (action === "list") return { reply: `Available studios:\n${Object.keys(studios).join("\n")}` };

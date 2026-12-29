@@ -9,9 +9,29 @@ additional Cloudflare Tunnel needed for this Worker deployment.
 Studio power commands, the existing dashboard, notes, and recovery controls remain
 available. `/start_single STUDIO` and `/stop_single STUDIO` control compute.
 The new `/training_*` commands control the selected checkout through its agent.
-Existing `/train_single`, `/exec`, dashboard shell/file controls, and startup
-commands retain their existing Lightning execution adapter; use the agent commands
-for training when Lightning's command API is unavailable. If automatic startup
+The dashboard’s **Training** tab shows training status, experiments, trial progress,
+processes, warnings, and full JSON, refreshed on demand
+with **Refresh training status** through the agent queue. Exec-capable agents run
+`manager.py status --json`; existing status-only project agents use their native
+status action; readable-only responses remain available as a summary. Detailed
+fields require JSON output through an exec-capable agent. Saved progress can lag,
+missing metrics show —, and exited does not imply successful completion.
+The **Experiments** section starts collapsed and lists higher experiment numbers
+first. **Currently running:** shows only running trials and their saved episode,
+timesteps, remaining timesteps, reward, and success rate. If the manager supplies
+no running flag for individual trials, sequential runs use the first incomplete
+trial in each running experiment.
+Each experiment has a **Delete** button. An exec-capable agent is required;
+confirming removes the entire experiment directory permanently. Running
+experiments must be stopped first. The agent rechecks the manager's listing and
+processes before deletion, rejects targets outside the training checkout and
+symlink paths, and keeps a saved receipt so polling cannot repeat a deletion.
+The server list displays the cached result below compute status,
+or grey NA when the agent is inaccessible. Training controls remain in Telegram.
+Select the Studio in its sidebar; website requests use that Studio’s registered
+agent without changing any Telegram user’s selection. Website status requests do not send Telegram notifications; their results remain
+saved in the agent queue.
+All Cloudflare `/exec`, `/train_single`, startup/recovery commands, dashboard Commands, files, and logs now execute through the registered Studio agent. Lightning is used only for compute power/status, with no command-execution API fallback. Install a command-capable agent in each Studio and add its launcher to `~/.lightning_studio/on_start.sh`. The [complete bundled-agent setup](README.md#install-a-command-agent-in-every-studio) contains all files, copy/configuration commands, and boot-hook code. Existing project-specific agents must advertise `exec` (start them with `--allow-exec`) to service commands and file RPCs. If automatic startup
 execution was previously enabled, `/startup_cmd_off STUDIO` disables that setting
 while leaving current work running. No settings are changed by this integration.
 
@@ -37,6 +57,13 @@ existing entries, and run `npm run configure` and `npm run secrets` if that
 configuration changed. `commandToRun` is optional for agent training controls.
 
 Register a unique agent ID against each configured **Studio alias**:
+
+Alternatively, use the website’s **+ Add Studio** and **Settings** forms. You can
+create/edit Studio connections there, register an agent with a custom or generated
+token, replace a token, and enable/disable the agent. Web-created Studios and agents
+are available to Telegram and scheduled controls immediately. After changing a token,
+update the agent environment in its Studio while keeping its ID and journal. The
+website shows generated tokens once; it does not rewrite `agents.local.json`.
 
 ```bash
 npm run agent:register -- spiking-acc2 studio_acc2 --remote
@@ -79,7 +106,7 @@ export DISTTRAINER_SERVER_URL='https://disttrainer-cloudflare.yaratermial.worker
 export DISTTRAINER_AGENT_ID='spiking-acc2'
 read -rsp 'Agent token from private agents.local.json: ' DISTTRAINER_AGENT_TOKEN
 export DISTTRAINER_AGENT_TOKEN
-python3 studio_agent.py
+python3 studio_agent.py --allow-exec
 ```
 
 Enter **only** the token at `spiking-acc2.token` from your private local file at the
@@ -156,8 +183,7 @@ and numeric values. The agent enforces project path/symlink boundaries and invok
 the existing `manager.py`. There are no live pause or checkpoint actions.
 `/training_exec {"argv":["python3","-V"],"cwd":"."}` is rejected unless the
 agent advertises `exec`, which requires explicitly starting it with `--allow-exec`.
-It passes an argument array without an implicit shell. Leave exec disabled unless
-you intend to permit arbitrary programs as the Studio user.
+It passes an argument array without an implicit shell. Enable exec for website Commands, files, logs, and configured workload launches; these run as the Studio user. Preserve the project agent and its journal when retaining richer training controls.
 
 ## Delivery, outages, and results
 
@@ -205,7 +231,7 @@ you intend to permit arbitrary programs as the Studio user.
   between sending and saving progress can duplicate a message chunk, never a
   training execution. Agent-truncated output and timeouts are labeled. Telegram
   previews cap output at 65,536 code points; complete submitted results remain in
-  D1. The endpoint accepts result JSON up to 1 MiB; unusually large serialized
+  D1. The endpoint accepts result JSON up to 4 MiB; unusually large serialized
   configuration output may need a smaller config file. `/training_result` gives
   a shorter preview. Notifications stop if the requesting user/chat is revoked.
 

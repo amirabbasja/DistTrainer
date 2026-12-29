@@ -79,6 +79,12 @@ export async function readSetup(directory = root) {
     }
     values.DASHBOARD_SECRET = secrets.DASHBOARD_SECRET;
   }
+  if (secrets.DASHBOARD_PASSWORD !== undefined) {
+    if (typeof secrets.DASHBOARD_PASSWORD !== 'string' || secrets.DASHBOARD_PASSWORD.length < 8 || secrets.DASHBOARD_PASSWORD.length > 256) {
+      throw new SetupError('Invalid DASHBOARD_PASSWORD in secrets.local.json: use 8–256 characters.');
+    }
+    values.DASHBOARD_PASSWORD = secrets.DASHBOARD_PASSWORD;
+  }
   if (Object.values(values).some(value => Buffer.byteLength(value, 'utf8') > 5120)) throw new SetupError('A Worker secret exceeds 5 KB. Shorten BOT_CONFIG or reduce the number of Studios.');
   return { settings, secrets, values };
 }

@@ -1,4 +1,4 @@
-import { Database } from './database.js';
+import { Database, sql } from './database.js';
 import { loadConfig } from './config.js';
 import { parseCommand } from './commands.js';
 import { Store } from './store.js';
@@ -10,10 +10,17 @@ import { equalSecret, readJSON } from './http.js';
 import { dashboard } from './dashboard.js';
 import { agentEndpoint } from './agents.js';
 import { trainingCommand, trainingTick, TrainingInputError } from './training.js';
+import { resolveSettings } from './studio-settings.js';
+import { AgentExecution } from './agent-execution.js';
+import { activationStatus, ACTIVATION_REQUIRED, checkActivation, requireActivation } from './activation.js';
 
 export function loadSettings(env) {
   if (!env.BOT_CONFIG) throw new Error('Missing bot configuration');
   return loadConfig(JSON.parse(env.BOT_CONFIG));
+}
+
+export async function runtimeSettings(env) {
+  return resolveSettings(loadSettings(env), new Database(env.DB));
 }
 
 function reply(text, chatId, parseMode) {
@@ -24,7 +31,7 @@ export async function webhook(request, env, now = Date.now(), ctx, dependencies 
   if (!equalSecret(request.headers.get('X-Telegram-Bot-Api-Secret-Token'), env.TELEGRAM_WEBHOOK_SECRET)) {
     return new Response('Forbidden', { status: 403 });
   }
-  const config = loadSettings(env);
+  let config = loadSettings(env);
   let update;
   try { update = await readJSON(request, 16384); }
   catch (error) { return new Response('Invalid request', { status: error instanceof RangeError ? 413 : 400 }); }
@@ -34,6 +41,7 @@ export async function webhook(request, env, now = Date.now(), ctx, dependencies 
       typeof message.text !== 'string' || !Number.isSafeInteger(update.update_id) || update.update_id < 0) {
     return new Response('OK');
   }
+  config = await runtimeSettings(env);
   let command;
   try {
     const training = await trainingCommand(message.text, message, update.update_id, config, new Database(env.DB), now);
@@ -46,6 +54,7 @@ export async function webhook(request, env, now = Date.now(), ctx, dependencies 
   catch (error) { return reply(error.message, config.chatId); }
   if (command.reply) return reply(command.reply, config.chatId, command.parseMode);
   if (command.tick) return reply('Saved work is processed automatically on minute cron ticks.', config.chatId);
+  if (!(await activationStatus(new Database(env.DB), now)).active) return reply(ACTIVATION_REQUIRED, config.chatId);
   // Persist before acknowledging. Background work starts immediately without
   // making Telegram wait for Lightning; cron remains the durable fallback.
   await new Store(new Database(env.DB)).enqueue(command, update.update_id, now);
@@ -64,7 +73,7 @@ export async function importLogin(request, env, now = Date.now()) {
   let input;
   try { input = await readJSON(request, 65536); }
   catch (error) { return new Response('Invalid request', { status: error instanceof RangeError ? 413 : 400 }); }
-  const config = loadSettings(env);
+  const config = await runtimeSettings(env);
   const configured = Object.values(config.studios).some(studio => studio.authMode === 'session' && (studio.sessionId ?? 'default') === input?.id);
   if (!configured) return new Response('Session is not configured', { status: 400 });
   try {
@@ -89,17 +98,39 @@ export function telegramAPI(env, fetcher = fetch) {
 }
 
 export async function tick(env, now = Date.now(), dependencies = {}) {
-  const config = loadSettings(env);
+  const startedAt = Date.now();
   const db = new Database(env.DB);
+  const activation = await activationStatus(db, now);
+  if (!activation.active) return { busy: false, processed: 0, paused: true };
+  // Check expiry locally on every HTTP request and re-read the lease before
+  // each Studio operation so a Stop click revokes an already-running tick.
+  const checkActive = () => checkActivation(activation, now + Date.now() - startedAt);
   const store = new Store(db);
   const owner = crypto.randomUUID();
   if (!(await store.acquire(owner, now))) return { busy: true };
   const fetcher = (dependencies.fetcher ?? fetch).bind(globalThis);
   // Bound every remote request. The cron tick has a five-minute DB lease.
-  const boundedFetch = (url, options = {}) => fetcher(url, { ...options, signal: AbortSignal.timeout(15000) });
+  const boundedFetch = async (url, options = {}) => {
+    checkActive();
+    return fetcher(url, { ...options, signal: AbortSignal.timeout(15000) });
+  };
   const auth = new SessionAuth(db, boundedFetch);
-  const clientFactory = dependencies.clientFactory ?? (studio => new LightningClient(studio, boundedFetch, auth));
   try {
+    const config = await runtimeSettings(env);
+    const createClient = dependencies.clientFactory ?? (studio => new LightningClient(studio, boundedFetch, auth,
+      new AgentExecution(Object.entries(config.studios).find(([, value]) => value === studio)[0], studio, db)));
+    // Recheck before each provider/agent call, including a tick that crosses expiry.
+    const clientFactory = studio => {
+      const client = createClient(studio);
+      return new Proxy(client, { get(target, key) {
+        const value = target[key];
+        return typeof value === 'function' ? async (...args) => {
+          checkActive();
+          await requireActivation(db);
+          return value.apply(target, args);
+        } : value;
+      } });
+    };
     // One job, one recovery check, one notification: even credential refreshes
     // and HTTP retries must fit the Workers Free 50-subrequest limit.
     const job = await store.nextJob(now);
@@ -118,7 +149,7 @@ export async function tick(env, now = Date.now(), dependencies = {}) {
     await store.cleanup(now);
     // Reserve subrequests for existing Lightning work and session refreshes.
     // The independent result handler can send four chunks without that work.
-    await trainingTick(env, config, now, telegramAPI(env, boundedFetch), 1);
+    if (!dependencies.agentResult) await trainingTick(env, config, now, telegramAPI(env, boundedFetch), 1);
     return { busy: false, processed: job ? 1 : 0 };
   } finally {
     await store.release(owner);
@@ -133,9 +164,20 @@ export default {
     // This route must precede the dashboard's general /api/ handler.
     if (path === '/api/agents' || path.startsWith('/api/agents/')) {
       try {
-        const config = loadSettings(env);
-        return await agentEndpoint(request, env, config, Date.now(), () => {
-          ctx?.waitUntil(trainingTick(env, config, Date.now(), telegramAPI(env)).catch(() => {
+        const config = await runtimeSettings(env);
+        return await agentEndpoint(request, env, config, Date.now(), command => {
+          ctx?.waitUntil((async () => {
+            const db = new Database(env.DB), now = Date.now();
+            if (!(await activationStatus(db, now)).active) return;
+            const jobs = await db.run(sql`UPDATE jobs SET available_at = ${now} WHERE done_at IS NULL
+              AND json_extract(options, '$.agentCommandId') = ${command.id} RETURNING id`);
+            const states = await db.run(sql`UPDATE studios SET next_check = ${now} WHERE mode != 'off'
+              AND json_extract(options, '$.agentCommandId') = ${command.id} RETURNING name`);
+            // The result route has already spent subrequests on authentication
+            // and persistence. Let cron deliver training notices in this case.
+            if (jobs.results.length || states.results.length) await tick(env, now, { agentResult: true });
+            else await trainingTick(env, config, now, telegramAPI(env));
+          })().catch(() => {
             console.error('Training result saved; Telegram notification will retry on cron');
           }));
         });

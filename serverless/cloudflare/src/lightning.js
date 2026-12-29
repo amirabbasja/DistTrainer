@@ -1,4 +1,4 @@
-// HTTP contracts follow lightning-sdk 2026.11.20 (Lightning-AI/sdk).
+// Lightning is used for compute status/start/stop only. In-Studio execution uses agents.
 // Keep provider-specific API details here so the scheduler stays independent.
 const ORIGIN = "https://platform.lightning.ai";
 const tokens = new Map();
@@ -37,12 +37,6 @@ exit "$code"`;
   return `bash -lc ${shellQuote(script)}`;
 }
 
-// Job IDs are internally generated ASCII. Hex encoding is deterministic across
-// cold invocations and keeps receipts/logs a single safe file name.
-function jobReceipt(id) {
-  return Array.from(id, char => char.charCodeAt(0).toString(16).padStart(2, '0')).join('');
-}
-
 export function statusFromResponse(body) {
   const inUse = body.inUse;
   const requested = body.requested;
@@ -58,10 +52,11 @@ export function statusFromResponse(body) {
 }
 
 export class LightningClient {
-  constructor(studio, fetcher, sessionAuth) {
+  constructor(studio, fetcher, sessionAuth, execution) {
     this.studio = studio;
     this.fetcher = (...args) => fetcher(...args);
     this.sessionAuth = sessionAuth;
+    this.execution = execution;
     this.path = `/v1/projects/${encodeURIComponent(studio.teamspaceId)}/cloudspaces/${encodeURIComponent(studio.studioId)}`;
   }
 
@@ -113,36 +108,20 @@ export class LightningClient {
   async stop() { return this.request("/stop", "POST"); }
 
   async train(options, id) {
-    let command = this.studio.commandToRun;
-    if (options.forceNewRun) command += " --forcenewrun";
-    if (Object.hasOwn(options, "config")) command += ` --forceconfig --config ${shellQuote(JSON.stringify(options.config))}`;
-    return this.submit(trainingCommand({ ...this.studio, commandToRun: command }, jobReceipt(id)));
+    return this.agent().train(options, id);
   }
 
   async execute(command, id) {
-    const receipt = jobReceipt(id);
-    const directory = `/teamspace/studios/this_studio/.disttrainer/${this.studio.studioId}`;
-    const sessionName = await this.submit(executionCommand(command, receipt, directory));
-    return { sessionName, logPath: `${directory}/commands/${receipt}.log` };
+    return this.agent().execute(command, id);
   }
 
-  async submit(command) {
-    const result = await this.request("/execute", "POST", {
-      command,
-      detached: true
-    });
-    if (!result.sessionName) throw new Error("Lightning did not return a detached command session");
-    return result.sessionName;
+  agent() {
+    if (!this.execution) throw new Error('Studio agent required for command execution; install and register the agent.');
+    return this.execution;
   }
 
-  // Short, bounded file RPCs use the SDK's synchronous execute response.
-  // User commands continue through the detached, durable job path above.
   async run(command) {
-    const result = await this.request('/execute', 'POST', { command, detached: false });
-    if (result.exitCode !== 0 || typeof result.output !== 'string') {
-      throw new Error('Lightning file command failed');
-    }
-    return result.output;
+    return this.agent().run(command);
   }
 }
 

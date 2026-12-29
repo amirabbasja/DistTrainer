@@ -30,7 +30,7 @@ async function fixture() {
     },
     run: async command => { calls.push(command); return JSON.stringify({ output: 'hello\n', running: false, exitCode: 7, logPath: '/log' }); },
   };
-  const dependencies = { loadSettings, tick: async () => {}, clientFactory: () => client };
+  const dependencies = { loadSettings, tick: async () => {}, clientFactory: () => client, executionFactory: () => client };
   let cookie = '';
   const request = (path, method = 'GET', body, extra = {}) => new Request(`${origin}${path}`, {
     method, headers: { Cookie: cookie, ...(body === undefined ? {} : { Origin: origin, 'Content-Type': 'application/json' }), ...extra },
@@ -49,13 +49,14 @@ test('dashboard assets render without credentials and use external CSP-safe scri
     assert.equal(response.status, 200);
     assert.match(response.headers.get('Content-Security-Policy'), /frame-ancestors 'none'/);
     const html = await response.text();
-    assert.match(html, /Files &amp; config/);
+    assert.match(html, /data-tab="files"[^>]*>Files<\/button>/);
+    assert.match(html, /data-tab="config"[^>]*>Config<\/button>/);
     assert.doesNotMatch(html, /PRIVATE_TOKEN|apiKey|refresh_token/);
   }
   const script = await (await worker.fetch(new Request(`${origin}/dashboard/app.js`), env)).text();
   new Script(script);
   assert.doesNotMatch(script, /innerHTML|sessionStorage/);
-  assert.match(script, /localStorage.setItem\(themeKey, button.dataset.theme\)/);
+  assert.match(script, /localStorage.setItem\(themeKey, theme\)/);
   assert.equal((await worker.fetch(new Request(`${origin}/api/session`), env)).status, 503);
 });
 
@@ -124,16 +125,16 @@ test('queued shell jobs preserve scripts and expose bounded output and nonzero e
   assert.equal((await s.send(`/api/studios/other/jobs/${encodeURIComponent(id)}/log`)).status, 404);
 });
 
-test('file access requires ready compute and shares the cron lease', async () => {
+test('file access uses agents independently of the Lightning lease and power status', async () => {
   const s = await fixture();
-  s.client.status = async () => ({ phase: 'Stopped', ready: false });
-  const stopped = await s.send('/api/studios/main/files');
-  assert.equal(stopped.status, 409);
-  assert.match((await stopped.json()).error, /Start it/);
-  assert.deepEqual(s.calls, []);
+  const productionDependencies = { ...s.dependencies, executionFactory: undefined };
+  const unavailable = await dashboard(s.request('/api/studios/main/files'), s.env, {}, productionDependencies);
+  assert.equal(unavailable.status, 409);
+  assert.match((await unavailable.json()).error, /Install and register/);
   const store = new Store(new Database(s.env.DB));
   await store.acquire('cron', Date.now());
   assert.equal((await s.send('/api/studios/main/status')).status, 409);
+  assert.equal((await s.send('/api/studios/main/files')).status, 200);
   await store.release('cron');
   s.client.status = async () => ({ phase: 'Running', ready: true });
   assert.equal((await s.send('/api/studios/main/status')).status, 200);
@@ -201,6 +202,10 @@ test('website requests preserve typed values, validate capabilities and reuse im
   assert.equal((await s.queue('main', 'set', { ...args, value: false }, requestId)).status, 409);
   assert.equal((await s.queue('main', 'logs', { path: 'logs/train.log', lines: 1001 })).status, 400);
   assert.equal((await s.queue('main', 'start', { resume: 'true' })).status, 400);
+  const invalidNumber = new Request(`${origin}/api/studios/main/training`, { method: 'POST',
+    headers: { Cookie: s.cookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: `{"agentId":"agent-main","action":"set","requestId":"${crypto.randomUUID()}","args":{"key":"rate","value":1e999}}` });
+  assert.equal((await dashboard(invalidNumber, s.env, {}, s.dependencies)).status, 400);
   assert.equal((await s.queue('main', 'exec', { argv: ['python3', '-V'] })).status, 400);
   await s.agents.heartbeat('agent-main', { hostname: 'fake-host', project_dir: '/fake/project', capabilities: ['status', 'exec'] }, s.now);
   assert.equal((await s.queue('main', 'start')).status, 400);
@@ -236,4 +241,14 @@ test('website queue handles concurrent inserts, agent delivery, indeterminate re
   await trainingTick(s.env, loadSettings(s.env), s.now + 400004, { sendMessage: async value => messages.push(value) });
   assert.deepEqual(messages, []);
   assert.deepEqual(s.calls, []);
+});
+
+test('website requests queued at the same millisecond retain insertion order at the agent', async () => {
+  const s = await agentFixture();
+  const agent = await s.agents.agent('agent-main');
+  const first = await s.agents.enqueueWeb(agent, 'status', {}, crypto.randomUUID(), s.now);
+  const second = await s.agents.enqueueWeb(agent, 'config', {}, crypto.randomUUID(), s.now);
+  assert.equal((await s.agents.poll(agent.id, ['status', 'config'], s.now)).id, first.id);
+  await s.agents.saveResult(first.id, agent.id, { status: 'succeeded', exit_code: 0, output: '', truncated: false }, s.now);
+  assert.equal((await s.agents.poll(agent.id, ['status', 'config'], s.now)).id, second.id);
 });

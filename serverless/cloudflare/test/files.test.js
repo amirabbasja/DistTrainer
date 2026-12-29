@@ -10,6 +10,30 @@ import { executionCommand, LightningClient } from '../src/lightning.js';
 const exec = promisify(execFile);
 const client = { run: async command => (await exec('bash', ['-c', command], { maxBuffer: 4 * 1024 * 1024, timeout: 10000 })).stdout };
 
+test('Config discovers only the project conf.json and overwrites it while preserving a backup', async () => {
+  const root = await mkdtemp(`${tmpdir()}/disttrainer-config-`);
+  try {
+    for (const folder of ['', 'Spiking_RL', 'Spiking-RL']) {
+      const project = folder ? `${root}/${folder}` : root;
+      await mkdir(`${project}/runs_data/1`, { recursive: true });
+      await writeFile(`${project}/runs_data/1/conf.json`, '{"saved_run":true}');
+      await writeFile(`${project}/conf.json`, '{"algorithm":"PPO","algorithm_options":{"learning_rate":0.003}}');
+      const opened = await fileOperation(client, 'read', root, { path: 'conf.json', trainingConfig: true });
+      assert.equal(opened.path, `${project}/conf.json`);
+      const edited = '{"algorithm":"PPO","algorithm_options":{"learning_rate":0.001},"debug":false}';
+      const saved = await fileOperation(client, 'write', root, { path: opened.path, content: edited, revision: opened.revision });
+      assert.equal(await readFile(opened.path, 'utf8'), edited);
+      assert.equal(await readFile(saved.backup, 'utf8'), opened.content);
+      assert.equal(await readFile(`${project}/runs_data/1/conf.json`, 'utf8'), '{"saved_run":true}');
+      await rm(`${project}/conf.json`);
+    }
+    await assert.rejects(fileOperation(client, 'read', root, { trainingConfig: true }), error => error.status === 404);
+    await writeFile(`${root}/Spiking_RL/conf.json`, '{}');
+    await writeFile(`${root}/Spiking-RL/conf.json`, '{}');
+    await assert.rejects(fileOperation(client, 'read', root, { trainingConfig: true }), error => error.status === 409);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('real file RPC lists hidden files, reads quoted Unicode names, and atomically saves with backups and conflicts', async () => {
   const root = await mkdtemp(`${tmpdir()}/disttrainer-files-`);
   const name = "it's a $(touch INJECTED) 配置.config";
@@ -107,15 +131,13 @@ test('shell logs include stderr, bounded tails, nonzero exit codes, and remain d
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test('short file commands use the synchronous Lightning response and reject failed commands', async () => {
+test('file commands delegate to agents without a Lightning execution fallback', async () => {
   const studio = { authMode: 'session', teamspaceId: 'team', studioId: 'studio' };
   const calls = [];
-  const adapter = new LightningClient(studio, async (url, options) => {
-    calls.push({ url, ...options });
-    return Response.json({ exitCode: 0, output: '{"content":"text"}\n' });
-  }, { token: async () => 'private-token' });
+  const adapter = new LightningClient(studio, () => assert.fail('File operations must not call Lightning'), undefined,
+    { run: async command => { calls.push(command); return '{"content":"text"}\n'; } });
   assert.equal(await adapter.run('python3 -c script'), '{"content":"text"}\n');
-  assert.deepEqual(JSON.parse(calls[0].body), { command: 'python3 -c script', detached: false });
-  const failed = new LightningClient(studio, async () => Response.json({ exitCode: 1, output: 'PRIVATE' }), { token: async () => 'token' });
-  await assert.rejects(failed.run('x'), error => !error.message.includes('PRIVATE'));
+  assert.deepEqual(calls, ['python3 -c script']);
+  const missing = new LightningClient(studio, () => assert.fail('No fallback allowed'));
+  await assert.rejects(missing.run('x'), /Studio agent required/);
 });

@@ -4,21 +4,157 @@ This implementation receives Telegram webhooks in a Cloudflare Worker, saves que
 
 The independent [Telegram Serverless implementation](../telegram/README.md) remains available. Use a separate Telegram bot and separate Lightning login if you want both deployments active simultaneously.
 
-## Training through studio agents
+## Install a command agent in every Studio
 
-Use the [studio-agent integration guide](STUDIO_AGENTS.md) to control training when
-Lightning's command API is unavailable. The same Worker exposes bearer-authenticated
-HTTPS polling/result endpoints and persists agent registrations, per-user target
-selection, immutable command queues, and results in D1. Keep one central bot and
-run one outbound-polling agent per Studio. New `/agents`, `/agent ID`, and
-`/training_*` commands use this route; existing Studio power controls remain available.
-This feature requires applying the additive `0002_training_agents.sql` migration
-before deployment. The guide includes registration, exact agent startup, multi-Studio
-configuration, outage behavior, and isolated tests.
+**Running commands inside a Studio requires an installed, registered, running agent.** Lightning API CLI execution is unavailable in this setup and is not used by this Cloudflare deployment. The website's **Commands**, file browser/editor, command logs, `/exec`, configured training commands, and startup/recovery commands all run through the Studio agent. Lightning is used only for compute start/stop/status. A stopped Studio cannot run its agent; start compute first, and have Lightning's `on_start.sh` launch the agent on every boot.
+
+The repository includes all agent code: [`agent/studio_agent.py`](agent/studio_agent.py) and [`agent/start-agent.sh`](agent/start-agent.sh). The command agent needs Linux, **Python 3.9+**, `bash`, and `flock`; it has no pip dependencies. It advertises `exec` by default. A project-specific agent such as Spiking_RL's `studio_agent.py` may be used instead, provided it is started with `--allow-exec`. Run only one agent for a given ID and preserve its journal when updating it.
+
+### 1. Deploy and register the agent
+
+On your PC, update the existing deployment:
+
+```bash
+cd /home/abbas/Desktop/Codes/DistTrainer/serverless/cloudflare
+npm run configure
+npm run db:migrate
+npm run secrets
+npm run deploy
+```
+
+In the website, add/select the Studio, open **Settings → Agent token**, enter a unique agent ID (for example `studio-acc2`), and choose **Generate & save token**. Copy the token shown once. Each Studio must have its own registration and token. Alternatively, for aliases present in your local `config.local.json`:
+
+```bash
+npm run agent:register -- studio-acc2 studio_acc2 --remote
+```
+
+That CLI saves the private token under `studio-acc2.token` in Git-ignored `agents.local.json`; it never prints the token. For website-created aliases, register from the website. The Worker URL for this installation is `https://disttrainer-cloudflare.yaratermial.workers.dev`; use your own root HTTPS URL if different, without `/dashboard` or `/api`.
+
+### 2. Copy the agent to the Studio
+
+Run these **on your PC**, from this updated checkout. Replace `lightning_acc2` with your Studio's configured SSH alias. Copying from this checkout works before the changes have been pushed to GitHub.
+
+```bash
+cd /home/abbas/Desktop/Codes/DistTrainer
+STUDIO_SSH_ALIAS=lightning_acc2
+ssh "$STUDIO_SSH_ALIAS" 'mkdir -p "$HOME/.local/share/disttrainer-agent"'
+scp serverless/cloudflare/agent/studio_agent.py \
+    serverless/cloudflare/agent/start-agent.sh \
+    "$STUDIO_SSH_ALIAS":.local/share/disttrainer-agent/
+```
+
+You can also upload those two files through the Studio file browser to `~/.local/share/disttrainer-agent/`. Do not overwrite an existing project-specific `studio_agent.py` or delete its journal. When migrating from a project-specific agent, stop its process first; unresolved journal entries belong to that implementation and must be resolved before replacing it. To keep its richer `/training_*` controls, keep that project agent and enable its `exec` capability instead.
+
+### 3. Configure and check the agent inside the Studio
+
+Run the following **in the Studio's terminal**. Replace the agent ID with the one you registered. The project directory defaults to the Studio root, which works for general shell commands and files. If you choose a narrower project directory, direct agent commands' `cwd` must remain inside it.
+
+```bash
+command -v python3 bash flock
+python3 --version
+mkdir -p "$HOME/.config/disttrainer"
+chmod 700 "$HOME/.config/disttrainer"
+export DISTTRAINER_SERVER_URL='https://disttrainer-cloudflare.yaratermial.workers.dev'
+export DISTTRAINER_AGENT_ID='studio-acc2'
+export DISTTRAINER_PROJECT_DIR='/teamspace/studios/this_studio'
+read -rsp 'Paste this agent token: ' DISTTRAINER_AGENT_TOKEN
+printf '\n'
+export DISTTRAINER_AGENT_TOKEN
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+path = Path.home() / '.config/disttrainer/agent.json'
+config = {
+    'server_url': os.environ['DISTTRAINER_SERVER_URL'],
+    'agent_id': os.environ['DISTTRAINER_AGENT_ID'],
+    'token': os.environ['DISTTRAINER_AGENT_TOKEN'],
+    'project_dir': os.environ['DISTTRAINER_PROJECT_DIR'],
+    'state_dir': str(Path.home() / '.local/state/disttrainer-agent' / os.environ['DISTTRAINER_AGENT_ID']),
+}
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w') as output:
+    json.dump(config, output, indent=2)
+    output.write('\n')
+path.chmod(0o600)
+PY
+unset DISTTRAINER_AGENT_TOKEN
+chmod 755 "$HOME/.local/share/disttrainer-agent/start-agent.sh"
+python3 "$HOME/.local/share/disttrainer-agent/studio_agent.py" \
+    --config "$HOME/.config/disttrainer/agent.json"
+```
+
+Leave that terminal running briefly and check `/agents` in Telegram, or the website's Studio agent connection. It should show **online** and advertise `exec`. This starts the agent only; no workload is launched. Press **Ctrl+C** to stop the foreground check before installing the boot hook.
+
+The private JSON file contains these fields, with your values:
+
+```json
+{
+  "server_url": "https://disttrainer-cloudflare.yaratermial.workers.dev",
+  "agent_id": "studio-acc2",
+  "token": "YOUR_AGENT_TOKEN",
+  "project_dir": "/teamspace/studios/this_studio",
+  "state_dir": "/home/YOUR_STUDIO_USER/.local/state/disttrainer-agent/studio-acc2"
+}
+```
+
+### 4. Add the launch to Lightning's on_start.sh
+
+Lightning runs `~/.lightning_studio/on_start.sh` whenever the Studio starts. Append the following hook **inside the Studio**, preserving all existing contents. The helper backgrounds the agent, redirects its log, and uses a lock to avoid duplicate launches.
+
+```bash
+mkdir -p "$HOME/.lightning_studio"
+touch "$HOME/.lightning_studio/on_start.sh"
+python3 - <<'PY'
+from pathlib import Path
+path = Path.home() / '.lightning_studio/on_start.sh'
+marker = '# DistTrainer Studio agent'
+text = path.read_text()
+if marker not in text:
+    with path.open('a') as output:
+        output.write('\n' + marker + '\n')
+        output.write('bash "$HOME/.local/share/disttrainer-agent/start-agent.sh" "$HOME/.config/disttrainer/agent.json"\n')
+PY
+bash "$HOME/.local/share/disttrainer-agent/start-agent.sh" \
+    "$HOME/.config/disttrainer/agent.json"
+tail -n 30 "$HOME/.local/state/disttrainer-agent/agent.log"
+```
+
+The resulting addition to `on_start.sh` is:
+
+```bash
+# DistTrainer Studio agent
+bash "$HOME/.local/share/disttrainer-agent/start-agent.sh" "$HOME/.config/disttrainer/agent.json"
+```
+
+See [Lightning's on-start documentation](https://media.lightning.ai/docs/platform/build/ai-studio/on-start-actions/) for the boot hook's location and behavior. Do not run the entire existing `on_start.sh` merely to test this addition; it may contain other workload launches. The direct helper command above starts only this agent.
+
+### 5. Run a command and verify reboot recovery
+
+In Telegram:
+
+```text
+/agents
+/exec studio_acc2 printf 'agent works\n'
+```
+
+Or open **Commands** on that Studio in the website and run `pwd` or `python3 -V`. The generic command agent also runs configured `commandToRun` launches from Overview and `/train_single`. The website’s **Training** tab can query `manager.py status --json` through its `exec` capability. Project-specific Telegram training actions still require a project agent that advertises those actions.
+
+At your next deliberate Studio restart, verify that the agent comes online automatically before running another command. Compute start/stop/status continue using the Lightning login, independently of the agent token. File reads/saves and command-log reads wait for agent results and never start compute automatically. Commands started through `/exec` or the website are detached; they keep running after closing the page and write stdout/stderr and exit codes under `<fileRoot>/.disttrainer/STUDIO_ID/commands/`.
+
+If an agent is offline, queued operations wait and undelivered requests expire after five minutes. Delivered requests stay unresolved until that same agent returns a result. Never delete the journal to force a retry: a command interrupted by an agent restart is reported **indeterminate** and is not automatically re-executed. Inspect its saved result and the Studio before deliberately issuing a fresh request.
+
+To replace a token, update it in **Settings → Agent token**, update the private `agent.json` in the Studio, then restart only the agent process. Use `pgrep -af 'studio_agent.py.*--config'` to identify the exact process and `kill PID` for that process before relaunching the helper. Training commands already detached are independent of the agent process. Agent logs omit tokens; avoid committing the private JSON or copying it into chat. The agent makes outbound HTTPS requests, uses an identifying User-Agent, rejects redirects, and requires no inbound port or Cloudflare Tunnel.
+
+The default poll interval is 5 seconds (roughly 17,280 idle requests/day per Studio). Set `DISTTRAINER_POLL_INTERVAL=10` before calling the start helper to reduce polling. Direct argv commands have a 120-second timeout by default (`--timeout` accepts up to 600); long shell/training launches use detached receipts so the agent remains available for files and logs. Results are capped at 4 MiB of serialized JSON; the website file editor remains limited to 256 KiB UTF-8 files.
 
 ## Web dashboard
 
-The same Worker serves a responsive dashboard at `/` and `/dashboard`, alongside the existing Telegram webhook. It uses the configured Studios, D1 command queue, scheduler, and dedicated Lightning logins. No additional frontend build, hosting service, database migration, or always-on local process is needed.
+Click **Start** in the top bar to enable Studio interactions for 24 hours. While active, **Renew 24 hours** extends the expiry to 24 hours from that click. **Stop** beside Start pauses Studio interactions immediately without stopping running compute or training; click **Start** to resume for a fresh 24 hours. Requests already in flight may finish. Activation is stored in D1 and shared across browsers, Telegram, cron, and agents. New and upgraded deployments begin paused until the first click. At expiry the app stops live compute checks, recovery, file/log requests, and command submission/delivery. Already-running compute and training continue; delivered agent results can still be saved. Settings and saved results remain accessible while paused. No additional database migration is required for the activation lease. **Running processes** in Training is collapsed by default; expand it to inspect process details.
+
+
+The same Worker serves a responsive dashboard at `/` and `/dashboard`, alongside the existing Telegram webhook. It uses the configured Studios, D1 command queues, scheduler, and dedicated Lightning logins. No additional frontend build, hosting service, or always-on local process is needed. Agent controls require `0002_training_agents.sql`; website Studio settings require the additive `0003_studio_settings.sql` migration. Apply all migrations before deploying. See [the agent guide](STUDIO_AGENTS.md).
+
+In Telegram, **Website** in `/help` includes a clickable dashboard link. Send `/website` (or `/help website`) to get the link directly.
 
 For an existing deployment:
 
@@ -26,20 +162,35 @@ For an existing deployment:
 cd serverless/cloudflare
 npm run configure
 npm run secrets
+npm run db:migrate
 npm run deploy
 ```
 
-`configure` generates a separate random `DASHBOARD_SECRET` in Git-ignored `secrets.local.json`, preserving existing secrets. Open `https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/dashboard` and enter that value as the dashboard access key. Do not use the Telegram token or Lightning import secret. For local development, run `npm run db:local` and `npm run dev` after configuring; use the local URL Wrangler prints.
+`configure` generates a separate random `DASHBOARD_SECRET` in Git-ignored `secrets.local.json`, preserving existing secrets. To use a normal login password, set `DASHBOARD_PASSWORD` in that private file (8–256 characters), then run `configure` and `secrets`. Open `https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/dashboard` and enter the configured password. With no `DASHBOARD_PASSWORD` binding, the existing dashboard access key remains the login credential. Do not use the Telegram token or Lightning import secret. For local development, run `npm run db:local` and `npm run dev` after configuring; use the local URL Wrangler prints.
 
-The key grants control of every configured Studio. Login exchanges it for a signed, HttpOnly, SameSite=Strict cookie valid for 12 hours (Secure over HTTPS); the key is not stored in browser storage. Signing out clears the browser cookie. To invalidate all existing sessions, replace `DASHBOARD_SECRET` with a fresh 64-character lowercase hex value and rerun `configure` and `secrets`. When that binding is absent, dashboard APIs stay disabled. Cloudflare’s existing protections apply; the application does not implement per-user accounts or a login rate limiter.
+The login grants control of every configured Studio. Login exchanges the password or key for a signed, HttpOnly, SameSite=Strict cookie valid for 12 hours (Secure over HTTPS); the credential is not stored in browser storage or frontend source. Signing out clears the browser cookie and token form fields. Changing the password or signing secret invalidates existing sessions. `DASHBOARD_SECRET` remains required as the private signing secret. Cloudflare’s existing protections apply; the application does not implement per-user accounts or a login rate limiter.
 
 Select a server in the sidebar, then use:
 
-- **Overview:** start, stop, restart, launch the configured training command, enable/disable keepalive or startup execution, and save/delete a server note. Selecting a server or clicking Refresh status contacts Lightning; the server list otherwise shows the last observed status. Activity shows the most recent 20 jobs for that server. Controls use the durable queue, with immediate processing and cron follow-up. Dashboard jobs appear in the web activity instead of sending Telegram replies.
-- **Files & config:** browse folders, including hidden files, and open `.config`, JSON, YAML, Python, or other UTF-8 text files up to 256 KiB. Edit and save, use Ctrl/Cmd+S, reload, or download the editor contents. Saves compare the opened SHA-256 revision with the current server file, reject conflicting edits with HTTP 409, preserve file mode, and atomically replace the file. Changed files are backed up under `<fileRoot>/.disttrainer/backups/`; backups have private permissions and are retained until you remove them. This is a text editor, without binary file transfer, uploads, rename, or deletion controls.
-- **Commands:** submit a shell command or multiline script for only the selected server. Commands run in `/teamspace/studios/this_studio`, survive closing the browser, and start stopped compute through the existing queue. The output panel polls the combined stdout/stderr log and shows the exit code when the shell finishes. Recent commands can be reopened. The panel displays the latest 64 KiB; the full log remains on the Studio. Abruptly stopped compute may leave no final exit-code marker.
+- **Training:** view overall training status, experiment states and directories, process IDs, start times, config/log paths, completed/total trials, and per-trial completion, saved episodes, timesteps/targets, average rewards, and success rates. Running process commands, manager warnings, and expandable full JSON are included. Progress bars use saved timestep counts; missing metrics show —. Saved files normally update every five episodes and at final stop conditions, so progress can lag. `exited` means a process ended without a manager stop and does not confirm success; inspect trial completion and logs. Click **Refresh training status** to query the Studio’s training manager through its agent. Status is green **Training: Active**, red **Training: Not active**, or grey **Training: NA** when unavailable or not checked yet. The server sidebar shows the same cached observation below compute status, without agent presence text. Loading the page, switching tabs, compute refreshes, and background polling never query the training manager. The last check time is shown in the tab. With an exec-capable agent, the refresh invokes Spiking-RL’s `manager.py status --json` in the agent project directory or its `Spiking_RL` / `Spiking-RL` subdirectory; set `project_dir` to the training checkout if needed. Existing status-only project agents use their native `status` action. If they return only a readable summary, the tab shows it and explains how to enable exec for all JSON fields. Missing, disabled, or disconnected agents and failed manager checks show NA. No configured `commandToRun` or Lightning command API is required.
+- **Overview:** start, stop, restart, launch the configured training command, enable/disable keepalive or startup execution, and save/delete a server note. Compute status is checked against Lightning for every Studio on page load and about every 5 minutes while the page is visible. The interval is shown above the compute controls. Refresh status forces a fresh check for all Studios. Failed checks show Unknown and retry on the next poll; agent controls remain available independently. Recent activity starts collapsed and shows the most recent 20 jobs when expanded. Controls use the durable queue, with immediate processing and cron follow-up. Dashboard jobs appear in the web activity instead of sending Telegram replies.
+- **Trial images:** each trial in the expanded Experiments list has a **wins_LQ.png** preview. Expand it to load the saved PNG from that trial’s directory through the Studio agent, or click **Load all images** on an experiment to open every trial preview. The bulk button loads missing previews sequentially, reuses loaded snapshots, and continues past missing files. **Refresh image** fetches a new snapshot; **Download PNG** saves the displayed snapshot locally. Reopening a loaded preview and background dashboard polls reuse the displayed image. Images are read from the directory supplied in `trial.directory` or `trial.path`, falling back to `<experiment>/<trial.name>/wins_LQ.png`. A missing image is reported inline. The Studio must be running with an exec-capable agent, and dashboard interactions must be active. Previews support PNGs up to 1 MiB inside the configured Studio file root. Preview responses are retained temporarily in the existing D1 command queue and removed by the next active scheduled cleanup once older than 24 hours; this feature needs no R2 subscription or agent update.
+- **Files:** browse folders, including hidden files, and open `.config`, JSON, YAML, Python, or other UTF-8 text files up to 256 KiB. Edit and save, use Ctrl/Cmd+S, reload, or download the editor contents. Saves compare the opened SHA-256 revision with the current server file, reject conflicting edits with HTTP 409, preserve file mode, and atomically replace the file. Changed files are backed up under `<fileRoot>/.disttrainer/backups/`; backups have private permissions and are retained until you remove them. This is a text editor, without binary file transfer, uploads, rename, or deletion controls.
+- **Config:** load and edit the Spiking-RL project’s `conf.json`, including nested environment, algorithm, and network options. The tab looks in the Studio file root and its `Spiking_RL` / `Spiking-RL` subdirectories, and displays the resolved path. If several configs are found, set the file root to the intended checkout. Saved run/experiment copies are excluded. **Save conf.json** or Ctrl/Cmd+S validates JSON and overwrites that same file using revision checks, atomic saves, and backups. Drafts survive tab changes; reloading, switching Studios, or signing out asks before discarding edits.
+- **Commands:** submit a shell command or multiline script for only the selected server. Commands run through the registered Studio agent, from `fileRoot` (the Studio root by default), survive closing the browser, and start stopped compute through the existing power queue. The output panel polls the combined stdout/stderr log and shows the exit code when the shell finishes. Recent commands can be reopened. The panel displays the latest 64 KiB; the full log remains on the Studio. Abruptly stopped compute may leave no final exit-code marker.
+- **Settings:** update the selected Studio’s Lightning resource IDs, authentication mode, session ID, API key, machine, interruptible compute, file root, and optional startup command. Blank API keys preserve the saved key. Use **+ Add Studio** in the sidebar to create a new alias; existing aliases remain fixed. Settings edits use revisions to reject stale saves. The ten-Studio limit still applies.
 
-File browsing, editing, and log reads require running compute with a restored filesystem and `python3` on the Studio. They never start stopped compute implicitly: use **Start server**, wait for readiness, and retry. File operations share the scheduler’s lease so rotating Lightning logins cannot refresh concurrently; a busy worker returns a retryable HTTP 409. Long-running commands use detached execution instead of holding a web request open.
+Settings also registers/enables/disables agents and replaces their tokens, accepting either a custom token or **Generate & save token**. A generated token appears once for copying. Existing agent tokens are stored as hashes and cannot be retrieved. Update the Studio agent’s environment after replacing its token; keep the same agent ID and local journal. Pending and delivered requests are preserved. Web changes do not rewrite private local `agents.local.json`; keep any local registration manifest consistent if you also use the CLI.
+
+For session authentication, **Lightning session tokens** accepts an access/refresh token pair and their expiry times from the same login. Times use the browser’s local timezone. Both must be valid for at least five more minutes. The panel lists Studios sharing that session ID; saving replaces their shared login. Token imports share the runner’s lease and retain the existing refresh-generation safeguards. Read APIs return only configured status and expiry metadata, never saved API keys or tokens.
+
+Website Studio edits are stored in D1 and override matching aliases from `BOT_CONFIG`; new aliases are merged in. Telegram, agent requests, dashboard operations, and scheduled recovery all resolve this configuration on their next operation. Re-running `configure` does not overwrite these D1 settings, and website edits do not rewrite `config.local.json`. Lightning session tokens use the existing D1 credential table; agent tokens remain hashed. Saving one settings form preserves drafts in the other forms.
+
+Training status refreshes use the same durable agent queue as Telegram with an explicit Studio target. Website requests do not change anyone’s Telegram selection or send Telegram replies. Each refresh has an immutable request ID and waits for that saved result; polling the pending request does not enqueue another command. Delivery, expiry after five minutes before execution, and indeterminate results follow the agent protocol. The Training tab shows read-only status and progress without training mutation controls or command history. Detailed snapshots load only on manual refresh and remain visible during background list polls; those polls transfer only the small overall summary. Telegram `/training_*` commands remain available. Stopping training leaves compute running; stopping a server shuts down compute.
+
+Choose **Dark**, **Gray**, or **White** in the Appearance dropdown on either the login screen or workspace. Only the theme preference is saved in browser local storage. The interface uses neutral colors and small, mostly 3 px corners.
+
+File browsing, editing, and log reads require running compute with a restored filesystem and `python3` on the Studio. They never start stopped compute implicitly: use **Start server**, wait for readiness, and retry. File operations use agent exec requests, independently of Lightning login refreshes. The browser polls a saved request ID while waiting; a missing or incompatible agent returns an actionable error. Long-running commands use detached execution instead of holding a web request open.
 
 Each Studio may specify an optional absolute `fileRoot` in `config.local.json`; it defaults to `/teamspace/studios/this_studio`. File operations resolve paths on the server and reject traversal or symlinks outside that root. Listings show at most 500 entries. This boundary applies to the file browser; an authenticated user’s arbitrary shell commands retain the Studio user’s normal filesystem access.
 
@@ -47,7 +198,7 @@ Each Studio may specify an optional absolute `fileRoot` in `config.local.json`; 
 
 ## 1. Install and configure
 
-You need Node.js 22.13+, Python with venv/pip, a Cloudflare account, a Telegram bot token from BotFather, and access to your Lightning account. This configuration targets the Cloudflare Free plan; no custom domain, external scheduler, or Python server is required.
+You need Node.js 22.13+, Python with venv/pip, a Cloudflare account, a Telegram bot token from BotFather, and access to your Lightning account. Each Studio also needs the Python command agent described above. This configuration targets the Cloudflare Free plan; no custom domain, external scheduler, or inbound Studio server is required.
 
 From the repository root:
 
@@ -217,7 +368,7 @@ Training accepts `forever`, `force_new_run`, and `force_config JSON`, for exampl
 /train_single studio_1 force_config {"learning_rate": 0.001, "label": "my run"}
 ```
 
-`forever` enables persistent training recovery, including relaunch after successful completion. Use session-only recovery if successful completion should end training. Your workload must implement the `--forcenewrun` and `--forceconfig --config` flags if you use them. Grid search, training-image uploads, and result downloads remain in the original Node/Python implementation; they are not implemented by either serverless target.
+`forever` enables persistent training recovery, including relaunch after successful completion. Use session-only recovery if successful completion should end training. Your workload must implement the `--forcenewrun` and `--forceconfig --config` flags if you use them. Grid search, Telegram training-image uploads, and bulk result downloads remain in the original Node/Python implementation; they are not implemented by either serverless target.
 
 ### Run arbitrary shell commands
 
@@ -229,9 +380,9 @@ Send a command directly in Telegram:
 /exec studio_1 python -c "print('hello from Telegram')"
 ```
 
-Everything after the Studio alias is shell text; quotes, pipes, redirects, and multiline scripts are preserved. Send plain command text without Markdown backtick fences. Commands run with `bash -lc` from `/teamspace/studios/this_studio`, using the same configured chat and user allowlist as other controls. No `commandToRun` configuration or upload is required.
+Everything after the Studio alias is shell text; quotes, pipes, redirects, and multiline scripts are preserved. Send plain command text without Markdown backtick fences. Commands run with `bash -lc` through the registered Studio agent from `fileRoot` (the Studio root by default), using the same configured chat and user allowlist as other controls. Install the agent and its `on_start.sh` hook first. No `commandToRun` configuration or upload is required.
 
-The bot first replies `Queued exec: studio_1.` Once the Studio is ready, it submits the command detached and replies with the output log path, under `/teamspace/studios/this_studio/.disttrainer/STUDIO_ID/commands/`. Both stdout and stderr go to that file; output and exit status are not streamed back to Telegram. "Submitted" confirms launch, not successful completion. Open the log in your Studio to inspect the result.
+The bot first replies `Queued exec: studio_1.` Once the Studio is ready, it submits the command detached and replies with the output log path, under `<fileRoot>/.disttrainer/STUDIO_ID/commands/`. Both stdout and stderr go to that file; output and exit status are not streamed back to Telegram. "Submitted" confirms launch, not successful completion. Open the log in your Studio to inspect the result.
 
 Each Telegram command is a separate one-off job. A receipt and per-job lock prevent a retry from launching it twice; independent commands can run alongside each other and training. `/exec` does not change the configured training command or enable recovery. A later `/pause` or `/stop` cancels older queued shell commands; `/pause` leaves commands already running alone, while `/stop` stops the Studio's compute.
 
@@ -256,7 +407,7 @@ Each immediate run or cron tick processes at most one queued job, one due recove
 
 Telegram update IDs deduplicate commands for seven days. Stop/pause jobs have priority and cancel older queued starts, training, and shell commands. One-off startup work times out after 30 minutes; provider failures back off and one-off jobs fail after three errors. Recovery continues retrying while enabled. Completed work and its saved reply commit in one SQL statement; delivery retries do not rerun the operation. A crash after a successful send can still duplicate a reply.
 
-Training uses Lightning's detached execute API, a remote `flock` lock, and file receipts. The workload survives the Worker invocation and logs to `/teamspace/studios/this_studio/.disttrainer/STUDIO_ID/training.log`. This lock does not detect manually launched training, and checkpoint recovery remains your workload's responsibility. The HTTP contracts follow lightning-sdk 2026.11.20 and may need updates if Lightning changes them.
+Training uses the Studio agent to start a detached process, a remote `flock` lock, and file receipts. The workload survives the Worker invocation and logs to `/teamspace/studios/this_studio/.disttrainer/STUDIO_ID/training.log`. This lock does not detect manually launched training, and checkpoint recovery remains your workload's responsibility. No command-execution request is sent to Lightning. Compute status/start/stop still use Lightning HTTP APIs.
 
 As checked on November 28, 2026, [Workers Free](https://developers.cloudflare.com/workers/platform/limits/) permits 100,000 requests/day, 10 ms CPU per invocation, and 50 subrequests per invocation. [D1 Free](https://developers.cloudflare.com/d1/platform/pricing/) includes 5 million rows read/day, 100,000 rows written/day, and 5 GB total storage. This tick's work is bounded and tested against the subrequest budget. Actual live CPU and database usage still need monitoring; a dry-run bundle is not a CPU benchmark. Stay on Free; exceeding quotas can stop operations until reset rather than requiring an automatic paid upgrade. Other Cloudflare products have their own pricing.
 

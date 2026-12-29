@@ -16,9 +16,11 @@ export class Store {
   }
 
   async acquire(owner, now) {
-    await this.db.run(sql`INSERT OR IGNORE INTO locks (name, expires_at) VALUES ('runner', 0)`);
-    return this.db.get(sql`UPDATE locks SET owner = ${owner}, expires_at = ${now + 300000}
-      WHERE name = 'runner' AND expires_at <= ${now} RETURNING name`);
+    // One atomic statement leaves room for the activation check within the
+    // Worker's subrequest budget, including on the runner's first invocation.
+    return this.db.get(sql`INSERT INTO locks (name, owner, expires_at) VALUES ('runner', ${owner}, ${now + 300000})
+      ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+      WHERE locks.expires_at <= ${now} RETURNING name`);
   }
   async release(owner) {
     return this.db.run(sql`UPDATE locks SET expires_at = 0 WHERE name = 'runner' AND owner = ${owner}`);
@@ -53,6 +55,13 @@ export class Store {
       ORDER BY next_check, name LIMIT 1`);
   }
   async cancelEarlier(job, now) {
+    const result = JSON.stringify({ status: 'failed', exit_code: null, output: `Cancelled by ${job.action} before delivery; the agent did not execute this command.`, truncated: false });
+    await this.db.run(sql`UPDATE training_commands SET result_json = ${result}, completed_at = ${now}, notified = 1
+      WHERE completed_at IS NULL AND first_delivery IS NULL AND id IN (
+        SELECT json_extract(options, '$.agentCommandId') FROM jobs WHERE studio = ${job.studio}
+          AND id != ${job.id} AND done_at IS NULL AND created_at <= ${job.created_at}
+        UNION SELECT json_extract(options, '$.agentCommandId') FROM studios WHERE name = ${job.studio}
+      )`);
     return this.db.run(sql`UPDATE jobs SET done_at = ${now}, error = ${`Cancelled by ${job.action}`}, notified = 1
       WHERE studio = ${job.studio} AND id != ${job.id} AND done_at IS NULL AND created_at <= ${job.created_at}
       AND action IN ('start', 'train', 'keepalive', 'exec', 'restart')`);
@@ -106,6 +115,10 @@ export class Store {
       : this.db.run(sql`UPDATE outbox SET attempts = attempts + 1, available_at = ${next} WHERE id = ${item.id}`);
   }
   async cleanup(now) {
+    // Image previews are temporary; keep command receipts long enough for RPC
+    // retries, then remove the binary payload rather than filling D1 forever.
+    await this.db.run(sql`DELETE FROM training_commands WHERE id >= 'web-training-image-' AND id < 'web-training-image.'
+      AND completed_at < ${now - 86400000} AND notified = 1`);
     // Keep undelivered results even if Telegram has been unavailable for a week.
     return this.db.run(sql`DELETE FROM jobs WHERE done_at < ${now - 7 * 86400000} AND notified = 1`);
   }

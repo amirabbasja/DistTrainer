@@ -6,7 +6,7 @@ export const MAX_FILE_BYTES = 256 * 1024;
 // Runs on the Studio, using only Python's standard library. Paths and content
 // are data in a JSON argv, never interpolated into Python or shell source.
 export const FILE_SCRIPT = String.raw`
-import os, sys, json, stat, hashlib, tempfile, fcntl, uuid
+import os, sys, json, stat, hashlib, tempfile, fcntl, uuid, base64
 from pathlib import Path
 
 MAX = 262144
@@ -35,11 +35,32 @@ def main():
     args = json.loads(sys.argv[1])
     root = Path(args["root"]).resolve(strict=True)
     raw = args.get("path", str(root))
+    if args.get("trainingConfig") and args["operation"] == "read":
+        candidates = [root / "conf.json", root / "Spiking_RL/conf.json", root / "Spiking-RL/conf.json"]
+        candidates = list(dict.fromkeys(candidate.resolve() for candidate in candidates if candidate.is_file()))
+        if not candidates:
+            fail("Spiking-RL conf.json not found. Set the Studio file root to the training checkout or its parent.", 404)
+        if len(candidates) != 1:
+            fail("Multiple conf.json files found. Set the Studio file root to the intended Spiking-RL checkout.", 409)
+        raw = str(candidates[0])
     path = Path(raw) if raw.startswith("/") else root / raw
     path = path.resolve(strict=True)
     if path != root and root not in path.parents:
         fail("Path is outside this server's file root", 403)
     op = args["operation"]
+    if op == "image":
+        if path.name != "wins_LQ.png":
+            fail("Choose the trial's wins_LQ.png image", 400)
+        regular(path)
+        with path.open("rb") as source:
+            data = source.read(1048577)
+            modified = os.fstat(source.fileno()).st_mtime
+        if len(data) > 1048576:
+            fail("The image preview supports PNG files up to 1 MiB", 413)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            fail("The trial image is not a PNG file", 415)
+        return {"path": str(path), "size": len(data), "modified": modified,
+                "dataUrl": "data:image/png;base64," + base64.b64encode(data).decode("ascii")}
     if op == "list":
         if not path.is_dir():
             fail("Choose a directory")
@@ -135,7 +156,7 @@ export class FileError extends Error {
 }
 
 export async function fileOperation(client, operation, root, options) {
-  const output = await client.run(fileCommand(operation, root, options));
+  const output = client.file ? await client.file(operation, root, options) : await client.run(fileCommand(operation, root, options));
   // Shell startup profiles can print diagnostics. Our single-line JSON result
   // is the final line, and JSON-escaped newlines in file content stay intact.
   let result;

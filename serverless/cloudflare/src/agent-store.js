@@ -51,12 +51,12 @@ export class AgentStore {
     const expires = Math.floor(now / 1000) + 300;
     // Negative update IDs are reserved for dashboard requests. Allocate inside
     // the insert so concurrent requests cannot collide with each other or Telegram.
-    await this.db.run(sql`INSERT OR IGNORE INTO training_commands
+    const saved = await this.db.get(sql`INSERT OR IGNORE INTO training_commands
       (id, agent_id, command_json, action, chat_id, user_id, update_id, created_at, expires_at, notified)
       SELECT ${id}, ${agent.id}, ${JSON.stringify({ id, action, args, expires_at: expires })}, ${action},
         'dashboard', 'dashboard', COALESCE(MIN(update_id), 0) - 1, ${now}, ${expires}, 1
-      FROM training_commands WHERE update_id < 0`);
-    return this.command(id);
+      FROM training_commands WHERE update_id < 0 RETURNING *`);
+    return saved ?? this.command(id);
   }
   async heartbeat(id, input, now) {
     await this.db.run(sql`UPDATE training_agents SET last_seen = MAX(COALESCE(last_seen, 0), ${now}), hostname = ${input.hostname},

@@ -236,6 +236,7 @@ test('file-backed central restart retains registration, selection, in-flight req
   try {
     const path = `${directory}/state.sqlite`;
     s = await setup({ db: new D1(path) });
+    s.env.DB.sqlite.prepare("INSERT INTO locks (name, expires_at) VALUES ('app-activation', ?)").run(now + 86400000);
     await s.send('/agent agent-a', 1);
     await s.send('/training_start', 2);
     const command = (await (await s.poll()).json()).command;
@@ -307,14 +308,15 @@ test('long Unicode output is plain text, bounded and resumes at saved part after
   await s.poll();
   const output = '<b>not HTML</b>\n' + '😀漢字'.repeat(8000);
   await s.result('agent-a', 'tg-2', { ...success, output, truncated: true, timed_out: true });
+  const notificationNow = (await s.store().command('tg-2')).completed_at;
   let attempts = 0;
   const api = { sendMessage: async message => {
     if (++attempts === 2) throw new Error('Telegram temporarily unavailable');
     s.messages.push(message);
   } };
-  await trainingTick(s.env, loadSettings(s.env), now + 1000, api);
+  await trainingTick(s.env, loadSettings(s.env), notificationNow + 1000, api);
   assert.equal((await s.store().command('tg-2')).notification_part, 1);
-  for (let i = 0; i < 8; i++) await s.notify(now + 61000);
+  for (let i = 0; i < 8; i++) await s.notify(notificationNow + 61000);
   assert.equal((await s.store().command('tg-2')).notified, 1);
   assert.ok(s.messages.every(message => message.text.length <= 3500 && !message.parse_mode));
   assert.ok(s.messages.every(message => !/[\ud800-\udbff]$/.test(message.text) && !/^[\udc00-\udfff]/.test(message.text)));

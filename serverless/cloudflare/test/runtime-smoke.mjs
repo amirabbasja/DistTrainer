@@ -3,16 +3,18 @@ import { Script } from 'node:vm';
 import { readFile, readdir } from 'node:fs/promises';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { tokenHash } from '../src/agent-store.js';
+import { managerStatus } from './training-fixture.js';
 
 // Exercise the actual compiled Worker and local D1 API, with fake credentials.
 // All outbound requests are blocked, including accidental provider requests.
 const settings = JSON.parse(await readFile('config.example.json', 'utf8'));
 const webhookSecret = 'a'.repeat(64), importSecret = 'b'.repeat(64), dashboardSecret = 'd'.repeat(64);
+const dashboardPassword = 'fake-runtime-password';
 const mf = new Miniflare(convertV4MiniflareOptions({
   modules: true, scriptPath: '.wrangler/check/worker.js', compatibilityDate: '2026-11-28',
   d1Databases: { DB: 'disttrainer-local-smoke' },
   bindings: { BOT_CONFIG: JSON.stringify(settings), TELEGRAM_BOT_TOKEN: '123456:FAKE_TOKEN',
-    TELEGRAM_WEBHOOK_SECRET: webhookSecret, LIGHTNING_IMPORT_SECRET: importSecret, DASHBOARD_SECRET: dashboardSecret },
+    TELEGRAM_WEBHOOK_SECRET: webhookSecret, LIGHTNING_IMPORT_SECRET: importSecret, DASHBOARD_SECRET: dashboardSecret, DASHBOARD_PASSWORD: dashboardPassword },
   outboundService: async () => new Response('Outbound requests disabled', { status: 503 }),
 }));
 try {
@@ -24,20 +26,25 @@ try {
   assert.equal((await mf.dispatchFetch('https://example.test/health')).status, 200);
   const page = await mf.dispatchFetch('https://example.test/dashboard');
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /Files &amp; config/);
+  assert.match(await page.text(), /data-tab="config"[^>]*>Config<\/button>/);
   const browserScript = await (await mf.dispatchFetch('https://example.test/dashboard/app.js')).text();
   new Script(browserScript);
   assert.doesNotMatch(browserScript, /__name\(/, 'Worker bundler helpers must not leak into standalone browser code');
   assert.equal((await mf.dispatchFetch('https://example.test/api/studios')).status, 401);
   const login = await mf.dispatchFetch('https://example.test/api/login', {
     method: 'POST', headers: { Origin: 'https://example.test', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ secret: dashboardSecret }),
+    body: JSON.stringify({ secret: dashboardPassword }),
   });
   assert.equal(login.status, 200);
   const cookie = login.headers.get('Set-Cookie').split(';')[0];
   const studios = await mf.dispatchFetch('https://example.test/api/studios', { headers: { Cookie: cookie } });
   assert.equal(studios.status, 200);
   assert.equal((await studios.json()).studios[0].name, 'studio_1');
+  const start = await mf.dispatchFetch('https://example.test/api/activation', {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.test', 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(start.status, 200);
+  assert.equal((await start.json()).activation.active, true);
   const note = await mf.dispatchFetch('https://example.test/api/studios/studio_1/action', {
     method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.test', 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'note', note: 'Dashboard runtime check' }),
@@ -84,7 +91,7 @@ try {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   const heartbeat = { protocol_version: 1, hostname: 'fake-runtime-studio', project_dir: '/isolated/project',
-    capabilities: ['status', 'start', 'stop', 'set', 'config', 'logs'] };
+    capabilities: ['status', 'start', 'stop', 'set', 'config', 'logs', 'exec'] };
   assert.equal((await agentPost('poll', heartbeat, 'wrong')).status, 401);
   assert.equal((await telegram('/agent runtime-agent', 100)).status, 200);
   assert.match((await (await telegram('/training_resume', 101)).json()).text, /Queued training start/);
@@ -119,5 +126,77 @@ try {
   const savedWebResult = await (await mf.dispatchFetch(`${trainingPath}/${webTrainingId}`, { headers: { Cookie: cookie } })).json();
   assert.deepEqual(savedWebResult.result, webResult);
   assert.equal((await db.prepare('SELECT notified FROM training_commands WHERE id = ?').bind(webTrainingId).first()).notified, 1);
-  console.log('Local Worker/D1 smoke passed: dashboard, private Lightning login, studio queues, agent bearer auth, Telegram routing, immutable redelivery, and durable idempotent results. All outbound calls blocked.');
+  const statusRequest = { requestId: crypto.randomUUID() };
+  const refreshTraining = () => mf.dispatchFetch('https://example.test/api/studios/studio_1/training-status', {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.test', 'Content-Type': 'application/json' },
+    body: JSON.stringify(statusRequest),
+  });
+  const statusPending = await refreshTraining();
+  assert.equal(statusPending.status, 202);
+  assert.deepEqual(await (await refreshTraining()).json(), await statusPending.json());
+  const statusCommand = (await (await agentPost('poll', heartbeat)).json()).command;
+  assert.equal(statusCommand.action, 'exec');
+  assert.match(statusCommand.args.argv[2], /'status', '--json'/);
+  assert.equal((await agentPost(`commands/${statusCommand.id}/result`, {
+    status: 'succeeded', exit_code: 0, output: JSON.stringify(managerStatus), truncated: false,
+  })).status, 200);
+  const trainingStatus = (await (await refreshTraining()).json()).training;
+  assert.equal(trainingStatus.state, 'active');
+  assert.deepEqual(trainingStatus.details, managerStatus);
+  const observedStudios = await (await mf.dispatchFetch('https://example.test/api/studios', { headers: { Cookie: cookie } })).json();
+  assert.equal(observedStudios.studios[0].training.state, 'active');
+  assert.equal(observedStudios.studios[0].training.details, undefined);
+  const deleteInput = { number: '6', path: '/project/experiments/6', requestId: crypto.randomUUID() };
+  const deleteExperiment = () => mf.dispatchFetch('https://example.test/api/studios/studio_1/delete-experiment', {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.test', 'Content-Type': 'application/json' },
+    body: JSON.stringify(deleteInput),
+  });
+  assert.equal((await deleteExperiment()).status, 202);
+  const deleteCommand = (await (await agentPost('poll', heartbeat)).json()).command;
+  assert.equal(deleteCommand.action, 'exec');
+  assert.match(deleteCommand.args.argv[2], /shutil\.rmtree/);
+  assert.deepEqual(JSON.parse(deleteCommand.args.argv[3]), { number: deleteInput.number, path: deleteInput.path });
+  const deletionReceipt = { deleted: true, number: deleteInput.number, path: deleteInput.path };
+  await agentPost(`commands/${deleteCommand.id}/result`, {
+    status: 'succeeded', exit_code: 0, output: JSON.stringify(deletionReceipt), truncated: false,
+  });
+  assert.deepEqual(await (await deleteExperiment()).json(), deletionReceipt);
+  const manage = (path, method, body) => mf.dispatchFetch(`https://example.test${path}`, { method,
+    headers: { Cookie: cookie, Origin: 'https://example.test', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await manage('/api/login', 'POST', { secret: dashboardSecret })).status, 401);
+  const addedStudio = { authMode: 'session', sessionId: 'web-session', teamspaceId: 'web-team', studioId: 'web-studio' };
+  assert.equal((await manage('/api/studios', 'POST', { name: 'web_added', studio: addedStudio })).status, 201);
+  assert.equal((await manage('/api/studios/web_added/settings', 'PUT', { revision: 1, machine: 'cpu-8' })).status, 200);
+  const register = await manage('/api/studios/web_added/agent-token', 'POST', { id: 'web-agent', generate: true, enabled: true });
+  assert.equal(register.status, 200);
+  const generated = await register.json();
+  assert.match(generated.token, /^[a-f0-9]{64}$/);
+  const webAgentPoll = token => mf.dispatchFetch('https://example.test/api/agents/web-agent/poll', { method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(heartbeat) });
+  assert.equal((await webAgentPoll(generated.token)).status, 200);
+  assert.equal((await manage('/api/studios/web_added/agent-token', 'POST', { id: 'web-agent', token: 'fake-replacement-token', enabled: true })).status, 200);
+  assert.equal((await webAgentPoll(generated.token)).status, 401);
+  assert.equal((await webAgentPoll('fake-replacement-token')).status, 200);
+  assert.match((await (await telegram('/list', 200)).json()).text, /web_added/);
+  const tokenBundle = { accessToken: 'FAKE_WEB_ACCESS', refreshToken: 'FAKE_WEB_REFRESH', accessExpiresAt: Date.now() + 3600000, refreshExpiresAt: Date.now() + 86400000 };
+  assert.equal((await manage('/api/studios/web_added/login-tokens', 'POST', tokenBundle)).status, 200);
+  const webSettings = await (await mf.dispatchFetch('https://example.test/api/studios/web_added/settings', { headers: { Cookie: cookie } })).json();
+  assert.equal(webSettings.studio.machine, 'cpu-8');
+  assert.equal(webSettings.session.state, 'ready');
+  assert.doesNotMatch(JSON.stringify(webSettings), /FAKE_WEB_ACCESS|FAKE_WEB_REFRESH|fake-replacement-token/);
+  const fileRequestId = crypto.randomUUID();
+  const filesURL = `https://example.test/api/studios/studio_1/files?path=/isolated/project&requestId=${fileRequestId}`;
+  const pendingFile = await mf.dispatchFetch(filesURL, { headers: { Cookie: cookie } });
+  assert.equal(pendingFile.status, 202);
+  const fileOperation = await pendingFile.json();
+  const fileCommand = (await (await agentPost('poll', heartbeat)).json()).command;
+  assert.equal(fileCommand.id, fileOperation.commandId);
+  assert.equal(fileCommand.action, 'exec');
+  assert.equal(fileCommand.args.argv[0], 'python3');
+  const listing = { root: '/isolated/project', path: '/isolated/project', parent: null, entries: [], truncated: false };
+  assert.equal((await agentPost(`commands/${fileCommand.id}/result`, { status: 'succeeded', exit_code: 0, output: JSON.stringify(listing), truncated: false })).status, 200);
+  const completedFile = await mf.dispatchFetch(filesURL, { headers: { Cookie: cookie } });
+  assert.equal(completedFile.status, 200);
+  assert.deepEqual(await completedFile.json(), listing);
+  console.log('Local Worker/D1 smoke passed: dashboard, on-demand training status, private Lightning login, studio queues, agent bearer auth, Telegram routing, immutable redelivery, and durable idempotent results. All outbound calls blocked.');
 } finally { await mf.dispose(); }

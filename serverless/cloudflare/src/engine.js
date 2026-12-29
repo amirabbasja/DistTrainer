@@ -1,7 +1,10 @@
 import { LOGIN_REQUIRED, LOGIN_BUSY, LOGIN_UNCERTAIN } from './session.js';
 import { escapeHTML } from './messages.js';
+import { AgentPending, AgentExecutionError } from './agent-execution.js';
+import { ActivationRequired } from './activation.js';
 
 export function safeError(error) {
+  if (error instanceof AgentExecutionError) return error.message;
   if ([LOGIN_REQUIRED, LOGIN_BUSY, LOGIN_UNCERTAIN].includes(error?.message)) return error.message;
   if (error?.message === 'Lightning /execute: HTTP 403') {
     return 'Lightning /execute: HTTP 403; command execution denied. Check the configured Lightning login and its Studio permissions';
@@ -71,9 +74,9 @@ export async function processJob(job, config, store, now, clientFactory) {
       const enabled = startupEnabled(state);
       state.mode = "off";
       const { note } = JSON.parse(state.options);
+      await store.cancelEarlier(job, now);
       state.options = JSON.stringify({ startupCommand: enabled, ...(note ? { note } : {}) });
       await store.save(state);
-      await store.cancelEarlier(job, now);
       if (job.action === "pause") return store.finish(job, `${job.studio}: recovery paused; older queued starts/commands cancelled.`, now);
       const client = clientFactory(studio);
       const status = await client.status();
@@ -161,6 +164,11 @@ export async function processJob(job, config, store, now, clientFactory) {
     await store.save(state);
     return store.finish(job, `${job.studio}: ${job.action === "train" ? "training command submitted in the Studio" : job.action === "restart" ? "restarted and running" : "running"}.`, now);
   } catch (error) {
+    if (error instanceof ActivationRequired) return;
+    if (error instanceof AgentPending) {
+      await store.saveJobOptions(job, { ...options, agentCommandId: error.id });
+      return store.defer(job, now);
+    }
     const message = safeError(error);
     if (job.attempts >= 2 || now - job.created_at > 30 * 60000) {
       if (job.action === "status") return store.finish(job,
@@ -184,7 +192,13 @@ export async function reconcile(state, config, store, now, clientFactory) {
     const result = await ensureRunning(client, state, now);
     const saved = JSON.parse(state.options);
     if (result.ready && (state.mode === "train" || (startupEnabled(state) && saved.startupRunId))) {
-      await client.train(saved, saved.startupRunId ?? `recovery:${state.name}:${now}`);
+      const runId = saved.startupRunId ?? saved.agentRunId ?? `recovery:${state.name}:${now}`;
+      saved.agentRunId = runId;
+      state.options = JSON.stringify(saved);
+      await store.save(state);
+      await client.train(saved, runId);
+      delete saved.agentRunId;
+      delete saved.agentCommandId;
       delete saved.startupRunId;
       state.options = JSON.stringify(saved);
     }
@@ -194,6 +208,12 @@ export async function reconcile(state, config, store, now, clientFactory) {
     await store.save(state);
     if (result.started) await store.notify(`recovery:${state.name}:${now}`, `${state.name}: stopped session detected; restart requested.`, now);
   } catch (error) {
+    if (error instanceof ActivationRequired) return;
+    if (error instanceof AgentPending) {
+      state.options = JSON.stringify({ ...JSON.parse(state.options), agentCommandId: error.id });
+      state.next_check = now + 60000;
+      return store.save(state);
+    }
     state.failures += 1;
     state.last_error = safeError(error);
     state.next_check = now + Math.min(2 ** Math.min(state.failures, 6), 60) * 60000;

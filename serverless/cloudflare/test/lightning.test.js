@@ -8,7 +8,7 @@ import { LightningClient, statusFromResponse, trainingCommand, executionCommand,
 
 const resource = { apiKey: "service-key", teamspaceId: "team", studioId: "studio", commandToRun: "python train.py" };
 
-test("HTTP adapter uses the SDK token, status, start, stop and detached execute contracts", async () => {
+test("HTTP adapter uses Lightning only for compute and delegates training to the Studio agent", async () => {
   const calls = [];
   const fetcher = async (url, options) => {
     calls.push({ url, ...options });
@@ -18,7 +18,8 @@ test("HTTP adapter uses the SDK token, status, start, stop and detached execute 
     if (url.endsWith("/execute")) return Response.json({ sessionName: "session-1" });
     return Response.json({});
   };
-  const client = new LightningClient(resource, fetcher);
+  const agentCalls = [];
+  const client = new LightningClient(resource, fetcher, undefined, { train: async (...args) => agentCalls.push(args) });
   assert.equal((await client.status()).phase, "Stopped");
   await client.start();
   await client.stop();
@@ -29,11 +30,8 @@ test("HTTP adapter uses the SDK token, status, start, stop and detached execute 
   assert.equal(tokenBody.get("grant_type"), "client_credentials");
   const start = calls.find(call => call.url.endsWith("/start"));
   assert.deepEqual(JSON.parse(start.body), { computeConfig: { name: "cpu-4", spot: false } });
-  const execute = JSON.parse(calls.at(-1).body);
-  assert.equal(execute.detached, true);
-  assert.match(execute.command, /flock -n 9/);
-  assert.match(execute.command, /--forcenewrun/);
-  assert.match(execute.command, /--forceconfig --config/);
+  assert.equal(calls.some(call => call.url.endsWith('/execute')), false);
+  assert.deepEqual(agentCalls, [[{ forceNewRun: true, config: { description: "it's fine" } }, 'job-1']]);
 });
 
 test("expired credentials are refreshed once, and API bodies are not exposed", async () => {
@@ -47,21 +45,17 @@ test("expired credentials are refreshed once, and API bodies are not exposed", a
   assert.equal(exchanges, 2);
 });
 
-test('shell execution uses detached requests and reports a stable per-job log path', async () => {
+test('shell execution requires an agent and never calls the Lightning execute endpoint', async () => {
   const calls = [];
-  const client = new LightningClient({ ...resource, authMode: 'session' }, async (url, options) => {
-    calls.push({ url, ...options });
-    return Response.json({ sessionName: 'shell-session' });
-  }, { token: async () => 'session-token' });
+  const receipt = { sessionName: 'agent-123', logPath: '/fake/commands/job.log' };
+  const client = new LightningClient(resource, () => assert.fail('Shell execution must not call Lightning'), undefined,
+    { execute: async (...args) => { calls.push(args); return receipt; } });
   const command = `printf '%s\\n' "it's  fine" | cat`;
-  const result = await client.execute(command, '1:main');
-  const directory = '/teamspace/studios/this_studio/.disttrainer/studio';
-  assert.deepEqual(result, { sessionName: 'shell-session', logPath: `${directory}/commands/313a6d61696e.log` });
-  assert.match(calls[0].url, /\/execute$/);
-  assert.deepEqual(JSON.parse(calls[0].body), { command: executionCommand(command, '313a6d61696e', directory), detached: true });
-  assert.equal(resource.commandToRun, 'python train.py');
-  const invalid = new LightningClient({ ...resource, authMode: 'session' }, async () => Response.json({}), { token: async () => 'token' });
-  await assert.rejects(invalid.execute(command, '1:main'), /did not return a detached command session/);
+  assert.deepEqual(await client.execute(command, '1:main'), receipt);
+  assert.deepEqual(calls, [[command, '1:main']]);
+  const missing = new LightningClient(resource, () => assert.fail('No Lightning fallback allowed'));
+  await assert.rejects(missing.execute(command, '1:main'), /Studio agent required/);
+  await assert.rejects(missing.train({}, '1:main'), /Studio agent required/);
 });
 
 test('shell commands preserve scripts, capture stdout/stderr and deduplicate without the training lock', async () => {

@@ -1,6 +1,7 @@
 import { Database } from './database.js';
 import { AgentStore, IDENTIFIER, tokenHash } from './agent-store.js';
 import { equalSecret, readJSON } from './http.js';
+import { activationStatus } from './activation.js';
 
 const actions = ['status', 'start', 'stop', 'set', 'config', 'logs', 'exec'];
 function json(body, status = 200) {
@@ -32,10 +33,12 @@ export async function agentEndpoint(request, env, config, now = Date.now(), onRe
       return json({ error: 'Unauthorized' }, 401);
     }
     let input;
-    try { input = await readJSON(request, match[3] ? 1024 * 1024 : 16384); }
+    try { input = await readJSON(request, match[3] ? 4 * 1024 * 1024 : 16384); }
     catch (error) { return json({ error: 'Invalid JSON request' }, error instanceof RangeError ? 413 : 400); }
     if (!match[3]) {
       if (!validPoll(input)) return json({ error: 'Invalid protocol version or poll fields' }, 400);
+      const activation = await activationStatus(store.db, now);
+      if (!activation.active) return json({ command: null, activation });
       await store.heartbeat(agent.id, input, now);
       await store.expire(now);
       return json({ command: await store.poll(agent.id, input.capabilities, now) });
@@ -48,7 +51,7 @@ export async function agentEndpoint(request, env, config, now = Date.now(), onRe
     // acknowledged without overwriting it or resetting Telegram progress.
     await store.saveResult(command.id, agent.id, input, now);
     await store.touch(agent.id, now);
-    onResult?.();
+    if ((await activationStatus(store.db, now)).active) onResult?.(command);
     return json({ accepted: true });
   } catch {
     console.error('Studio agent request failed; check D1 migration and availability');

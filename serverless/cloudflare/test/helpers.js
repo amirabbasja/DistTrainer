@@ -33,8 +33,11 @@ export const baseSettings = {
   studios: { main: { authMode: 'session', sessionId: 'default', teamspaceId: 'team', studioId: 'studio', commandToRun: 'python train.py' } },
 };
 
-export function environment(settings = baseSettings) {
-  return { DB: new D1(), BOT_CONFIG: JSON.stringify(settings), TELEGRAM_BOT_TOKEN: `123456:${'T'.repeat(32)}`,
+export function environment(settings = baseSettings, { active = true } = {}) {
+  const DB = new D1();
+  // Keep feature fixtures active across their fixed and real test clocks.
+  if (active) DB.sqlite.prepare("INSERT INTO locks (name, expires_at) VALUES ('app-activation', ?)").run(8e15);
+  return { DB, BOT_CONFIG: JSON.stringify(settings), TELEGRAM_BOT_TOKEN: `123456:${'T'.repeat(32)}`,
     TELEGRAM_WEBHOOK_SECRET: webhookSecret, LIGHTNING_IMPORT_SECRET: importSecret };
 }
 

@@ -15,6 +15,8 @@ Use Node.js 22.13+ for setup and tests, Python for the initial Lightning SDK bro
 
 Each target has its own `config.example.json`, package/lockfile, login helpers, backend, and tests. Start inside the chosen directory and follow its README in order. The full repository README also includes setup summaries for both targets.
 
+Cloudflare runs commands, files, and configured workload launches through installed Studio agents. Add the agent launcher to Lightning’s `~/.lightning_studio/on_start.sh` in every Studio. Follow the [complete agent installation and boot-hook instructions](cloudflare/README.md#install-a-command-agent-in-every-studio). The older Telegram Serverless target is retained as a legacy implementation and has not been migrated to this command-agent route.
+
 ## Cloudflare sequence
 
 ```bash

@@ -290,38 +290,44 @@ test('local import keeps secrets out of argv/URLs and removes the file only on c
 });
 
 test('one tick remains below 50 subrequests with job, recovery, notification and 401 refreshes', async () => {
-  const env = environment();
-  const db = new Database(env.DB);
-  const store = new Store(db);
-  const current = Date.now();
-  const login = { ...sdkLogin, access_expires_at: (current + 3600000) / 1000, refresh_expires_at: (current + 86400000) / 1000 };
-  await importSession(db, fromSDKLogin(login), current);
-  await store.enqueue({ targets: ['main'], action: 'train', options: {} }, 1, current);
-  await store.save({ name: 'main', mode: 'train', options: '{}', next_check: current, last_status: 'Running', failures: 0, last_error: null });
-  const agents = new AgentStore(db);
-  await agents.enqueue({ id: 'fake-budget-agent' }, 'logs', { path: 'fake.log' },
-    { chat: { id: -100123 }, from: { id: 42 } }, 999, current);
-  await env.DB.prepare('UPDATE training_commands SET first_delivery = ? WHERE id = ?').bind(current, 'tg-999').run();
-  await agents.saveResult('tg-999', 'fake-budget-agent', {
-    status: 'succeeded', exit_code: 0, output: 'x'.repeat(20000), truncated: false,
-  }, current);
-  env.DB.calls = 0;
-  let http = 0, rotations = 0;
-  const rejected = new Set();
-  await tick(env, current, { fetcher: async (url, options) => {
-    http++;
-    if (url.endsWith('/oidc/token')) return Response.json({
-      access_token: `access-${++rotations}`, refresh_token: `refresh-${rotations}`, expires_in: 3600,
-      refresh_expires_at: new Date(current + 86400000).toISOString(),
-    });
-    if (url.startsWith('https://api.telegram.org/')) return Response.json({ ok: true });
-    if (!rejected.has(url)) { rejected.add(url); return Response.json({}, { status: 401 }); }
-    if (url.endsWith('/codestatus')) return Response.json({ inUse: { phase: 'CLOUD_SPACE_INSTANCE_STATE_RUNNING' } });
-    return Response.json({ sessionName: 'detached' });
-  } });
-  assert.equal(rotations, 2);
-  assert.equal((await agents.command('tg-999')).notification_part, 1);
-  assert.ok(env.DB.calls + http < 50, `${env.DB.calls} D1 + ${http} HTTP subrequests`);
+  for (const agentResult of [false, true]) {
+    const env = environment();
+    const db = new Database(env.DB);
+    const store = new Store(db);
+    const current = Date.now();
+    const login = { ...sdkLogin, access_expires_at: (current + 3600000) / 1000, refresh_expires_at: (current + 86400000) / 1000 };
+    await importSession(db, fromSDKLogin(login), current);
+    await store.enqueue({ targets: ['main'], action: 'train', options: {} }, 1, current);
+    await store.save({ name: 'main', mode: 'train', options: '{}', next_check: current, last_status: 'Running', failures: 0, last_error: null });
+    const agents = new AgentStore(db);
+    env.DB.sqlite.prepare('INSERT INTO training_agents (id, studio, token_sha256, registered_at, capabilities) VALUES (?, ?, ?, ?, ?)')
+      .run('fake-budget-agent', 'main', 'a'.repeat(64), current, '["exec"]');
+    await agents.enqueue({ id: 'fake-budget-agent' }, 'logs', { path: 'fake.log' },
+      { chat: { id: -100123 }, from: { id: 42 } }, 999, current);
+    await env.DB.prepare('UPDATE training_commands SET first_delivery = ? WHERE id = ?').bind(current, 'tg-999').run();
+    await agents.saveResult('tg-999', 'fake-budget-agent', {
+      status: 'succeeded', exit_code: 0, output: 'x'.repeat(20000), truncated: false,
+    }, current);
+    env.DB.calls = 0;
+    let http = 0, rotations = 0;
+    const rejected = new Set();
+    await tick(env, current, { agentResult, fetcher: async (url, options) => {
+      http++;
+      assert.equal(url.endsWith('/execute'), false, 'No Lightning execution API fallback');
+      if (url.endsWith('/oidc/token')) return Response.json({
+        access_token: `access-${++rotations}`, refresh_token: `refresh-${rotations}`, expires_in: 3600,
+        refresh_expires_at: new Date(current + 86400000).toISOString(),
+      });
+      if (url.startsWith('https://api.telegram.org/')) return Response.json({ ok: true });
+      if (!rejected.has(url)) { rejected.add(url); return Response.json({}, { status: 401 }); }
+      if (url.endsWith('/codestatus')) return Response.json({ inUse: { phase: 'CLOUD_SPACE_INSTANCE_STATE_RUNNING' } });
+      return Response.json({ sessionName: 'detached' });
+    } });
+    assert.equal(rotations, 1);
+    assert.equal((await agents.command('tg-999')).notification_part, agentResult ? 0 : 1);
+    const reserved = agentResult ? 10 : 0;
+    assert.ok(env.DB.calls + http + reserved < 50, `${env.DB.calls} D1 + ${http} HTTP subrequests, plus ${reserved} reserved for the agent result handler`);
+  }
 });
 
 test('start and session keepalive work with omitted, empty, or whitespace-only commands', async () => {

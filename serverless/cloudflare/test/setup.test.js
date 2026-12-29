@@ -43,6 +43,10 @@ test('setup uploads a separate dashboard key and validates it without echoing va
     await writeFile(`${directory}/config.local.json`, JSON.stringify(baseSettings));
     await writeFile(`${directory}/secrets.local.json`, JSON.stringify({ ...fakeSecrets, DASHBOARD_SECRET: 'c'.repeat(64) }));
     assert.equal((await readSetup(root)).values.DASHBOARD_SECRET, 'c'.repeat(64));
+    await writeFile(`${directory}/secrets.local.json`, JSON.stringify({ ...fakeSecrets, DASHBOARD_SECRET: 'c'.repeat(64), DASHBOARD_PASSWORD: 'fake-local-password' }));
+    assert.equal((await readSetup(root)).values.DASHBOARD_PASSWORD, 'fake-local-password');
+    await writeFile(`${directory}/secrets.local.json`, JSON.stringify({ ...fakeSecrets, DASHBOARD_PASSWORD: 'short' }));
+    await assert.rejects(readSetup(root), error => /DASHBOARD_PASSWORD/.test(error.message) && !/short/.test(error.message));
     await writeFile(`${directory}/secrets.local.json`, JSON.stringify({ ...fakeSecrets, DASHBOARD_SECRET: 'PRIVATE_BAD_KEY' }));
     await assert.rejects(readSetup(root), error => /DASHBOARD_SECRET/.test(error.message) && !/PRIVATE_BAD_KEY/.test(error.message));
   } finally { await rm(directory, { recursive: true, force: true }); }

@@ -1,5 +1,6 @@
 import { Database } from './database.js';
 import { AgentStore, IDENTIFIER } from './agent-store.js';
+import { activationStatus, ACTIVATION_REQUIRED } from './activation.js';
 
 export class TrainingInputError extends Error {}
 
@@ -125,6 +126,7 @@ export async function trainingCommand(text, message, updateId, config, db, now) 
     if (!item || item.chat_id !== chat) throw new TrainingInputError('Command not found in this chat.');
     return item.result_json ? resultText(item, 1400) : `${item.agent_id} · ${item.action} · ${item.id}: ${item.first_delivery === null ? 'queued; waiting for agent' : 'awaiting result; executing or disconnected'}. Expires before execution at ${new Date(item.expires_at * 1000).toISOString()}.`;
   }
+  if (!(await activationStatus(db, now)).active) return ACTIVATION_REQUIRED;
   const args = argumentsFor(name, tail), action = commandActions[name];
   const saved = await store.command(`tg-${updateId}`);
   if (saved) return `Queued training ${saved.action} for ${saved.agent_id} (${saved.id}); saved request unchanged.`;
